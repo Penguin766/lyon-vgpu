@@ -154,6 +154,8 @@ mounts Z:. Z: then comes back by itself at every boot.
 - **Read-only shares and delete:** Windows reports deleting a file as
   successful, because it deletes on close and the refusal comes too late.
   The file stays, on both sides.
+- **Checking it:** `tests/guest/virtiofs/check.py NAME` tests the share
+  the VM runs with, from the host, and prints PASS or FAILED.
 
 ## create
 

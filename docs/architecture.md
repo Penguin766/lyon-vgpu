@@ -726,8 +726,8 @@ SDL3 window on KWin/Wayland: windowed or borderless full screen
     those count as pulls too when the cursor is found exactly back on the
     point. It ends as `recentre` does (off the point for 150 ms, another
     window in front) or when `recentre` locks. Measured with a stand-in
-    for lyon-view on QMP (`tests/guest/pointer/watch.cs` writes the state
-    to a file): 418–427 px, the drag's own, against 1565–3750 before, with
+    for lyon-view on QMP (`tests/guest/pointer/jump.py`, which also runs
+    the desktop checks below): 418–427 px, the drag's own, against 1565–3750 before, with
     `pulled` 35 ms after the program centred the cursor. On the desktop,
     16 s of tablet motion set nothing; that took skipping a cursor still on
     the previous report's target, as Windows moves it after the report's
