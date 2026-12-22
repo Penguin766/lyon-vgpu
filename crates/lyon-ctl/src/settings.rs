@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::edition::Edition;
 use crate::config::{DisplayKind, ShareSettings, VmConfig, parse_refresh_mhz, parse_resolution, parse_size_mib};
 use crate::paths::{self, check_vm_name};
 use crate::vm::CreateOptions;
@@ -25,7 +26,7 @@ pub struct NewVm {
     pub password: String,
     pub locale: String,
     pub keyboard: String,
-    pub iot_edition: bool,
+    pub edition: Edition,
     pub gpu_driver: bool,
 }
 
@@ -43,7 +44,7 @@ impl Default for NewVm {
             password: String::new(),
             locale: "en-US".into(),
             keyboard: "0409:00000409".into(),
-            iot_edition: true,
+            edition: Edition::Iot,
             gpu_driver: true,
         }
     }
@@ -54,7 +55,7 @@ impl NewVm {
         let name = self.name.trim().to_string();
         check_vm_name(&name)?;
         let iso = match self.iso.trim() {
-            "" => find_installer()?,
+            "" => find_installer(self.edition)?,
             p => PathBuf::from(expand_tilde(p)?),
         };
         let user = match self.user.trim() {
@@ -84,7 +85,7 @@ impl NewVm {
             password: self.password.clone(),
             locale: self.locale.trim().to_string(),
             keyboard: self.keyboard.trim().to_string(),
-            iot_edition: self.iot_edition,
+            edition: self.edition,
             gpu_driver: self.gpu_driver,
         })
     }
@@ -312,22 +313,22 @@ pub fn check_windows_user(user: &str) -> Result<()> {
     Ok(())
 }
 
-/// The Windows 11 LTSC ISO in ~/Downloads, if there is exactly one.
-pub fn find_installer() -> Result<PathBuf> {
+/// The edition's installer in ~/Downloads, if there is exactly one.
+pub fn find_installer(edition: Edition) -> Result<PathBuf> {
     let dl = paths::home()?.join("Downloads");
     let mut found: Vec<PathBuf> = fs::read_dir(&dl)
         .with_context(|| format!("reading {}", dl.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-            n.ends_with(".iso") && n.contains("windows_11") && n.contains("ltsc")
+            edition.iso_name_matches(&n)
         })
         .collect();
     found.sort();
     match found.len() {
         1 => Ok(found.remove(0)),
-        0 => bail!("no Windows 11 LTSC ISO in {}; name the installer's path", dl.display()),
-        _ => bail!("several Windows 11 LTSC ISOs in {}; name the installer's path", dl.display()),
+        0 => bail!("no {} in {}; name the installer's path", edition.media(), dl.display()),
+        _ => bail!("several ISOs in {} could be the {}; name the installer's path", dl.display(), edition.media()),
     }
 }
 

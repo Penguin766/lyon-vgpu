@@ -6,6 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
+use crate::edition::Edition;
 use crate::paths::{self, Paths};
 use crate::{settings, vm};
 
@@ -177,13 +178,16 @@ pub fn checks(paths: &Paths) -> Vec<Check> {
             ),
         )
     });
-    match settings::find_installer() {
-        Ok(p) => out.push(Check {
-            mark: Mark::Ok,
-            what: "Windows installer".into(),
-            detail: p.display().to_string(),
-        }),
-        Err(e) => out.push(note("Windows installer", format!("{e:#}"))),
+    // The LTSC ISO (the default editions) and Microsoft's Windows 11 ISO (Pro).
+    let ltsc = settings::find_installer(Edition::Iot);
+    let pro = settings::find_installer(Edition::Pro);
+    for (what, found) in [("Windows installer (LTSC)", &ltsc), ("Windows installer (Pro)", &pro)] {
+        if let Ok(p) = found {
+            out.push(Check { mark: Mark::Ok, what: what.into(), detail: p.display().to_string() });
+        }
+    }
+    if let (Err(e), Err(_)) = (&ltsc, &pro) {
+        out.push(note("Windows installer", format!("{e:#}")));
     }
     if paths::home().is_ok_and(|h| Path::new(&h.join(".local/share/reims-ctl")).exists()) {
         out.push(note("reims-vgpu", "installed too; lyon-ctl uses none of its files".into()));

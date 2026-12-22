@@ -21,6 +21,7 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wr
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::{DisplayKind, InstallState, VmConfig, refresh_label};
+use crate::edition::Edition;
 use crate::form::{Field, Form, Outcome, wrap_count};
 use crate::paths::{self, Paths};
 use crate::settings::{self, Change, NewVm};
@@ -1144,22 +1145,28 @@ fn log_view(vm: &str, files: Vec<PathBuf>, i: usize) -> Overlay {
 }
 
 fn create_form(new: &NewVm, start: bool) -> Form {
-    let found = settings::find_installer()
-        .map(|p| tilde(&p))
-        .unwrap_or_else(|_| "none found in ~/Downloads: type its path".into());
+    // The edition's one in ~/Downloads, for each edition with one there.
+    let found: Vec<String> = [Edition::Iot, Edition::Pro]
+        .into_iter()
+        .filter_map(|e| {
+            let what = if e == Edition::Pro { "Pro" } else { "LTSC" };
+            settings::find_installer(e).ok().map(|p| format!("{what}: {}", tilde(&p)))
+        })
+        .collect();
+    let found = if found.is_empty() { "none found in ~/Downloads: type its path".into() } else { found.join(" · ") };
     Form::new(
         "New Windows VM",
         "create",
         vec![
             Field::text("name", "Name", &new.name, "1 to 15 letters, digits and dashes. It is also Windows' computer name."),
-            Field::text("iso", "Installer", &new.iso, "The Windows 11 IoT Enterprise LTSC (or Enterprise LTSC) ISO. Empty: the one in ~/Downloads.")
+            Field::text("iso", "Installer", &new.iso, "The Windows 11 Enterprise LTSC ISO (for the LTSC editions) or Windows 11 ISO (for Pro). Empty: the edition's one in ~/Downloads.")
                 .placeholder(&found),
             Field::choice(
                 "edition",
                 "Edition",
-                &["IoT Enterprise LTSC", "Enterprise LTSC"],
-                if new.iot_edition { 0 } else { 1 },
-                "The edition Setup installs from the ISO.",
+                &Edition::ALL.map(|e| e.label()),
+                Edition::ALL.iter().position(|e| *e == new.edition).unwrap_or(0),
+                "The edition Setup installs. Pro comes from Microsoft's Windows 11 ISO and runs unactivated until you enter your own key.",
             ),
             Field::text("user", "Windows user", &new.user, "The Windows account Setup makes, which logs on by itself. Empty: your user name here.")
                 .placeholder(&settings::default_user()),
@@ -1193,7 +1200,7 @@ fn new_vm_of(form: &Form) -> (NewVm, bool) {
             password: form.text("password"),
             locale: form.text("locale"),
             keyboard: form.text("keyboard"),
-            iot_edition: form.index("edition") == 0,
+            edition: Edition::ALL[form.index("edition")],
             gpu_driver: form.on("gpu_driver"),
         },
         form.on("start"),
@@ -1386,8 +1393,8 @@ on this host's GPU, in a window at the host screen's refresh rate.
 
   ↑ ↓ / j k   choose a VM
   Enter       open its menu: what can be done with it now, each with its key
-  n           create a VM: Windows 11 IoT Enterprise LTSC from the ISO in ~/Downloads (or
-              another), installed unattended with the GPU driver and lyon's guest tools. With
+  n           create a VM: Windows 11 IoT Enterprise LTSC (or Enterprise LTSC, or Pro) from its
+              ISO in ~/Downloads (or another), installed unattended with the GPU driver and lyon's guest tools. With
               Start it on, it starts once made and Setup runs in its window, 10 to 20 minutes;
               lyon-ctl waits for its first logon, then takes the install media out
   s           start it, with its window

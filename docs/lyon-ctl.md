@@ -171,28 +171,42 @@ mounts Z:. Z: then comes back by itself at every boot.
 | `cache/` | DXVK's and vkd3d-proton's shader caches (QEMU also runs in the VM's folder) |
 | `logs/` | `qemu.log` (and `qemu.prev.log`; DXVK's and vkd3d-proton's messages are in it), `swtpm.log`, `firstlogon.log` |
 
-Options: `--iso` (default: the one Windows 11 LTSC ISO in `~/Downloads`),
+Options: `--iso` (default: the edition's ISO in `~/Downloads`, if there is
+exactly one),
 `--cpus 8`, `--memory 16G`, `--disk 128G`, `--resolution 1920x1080`,
 `--refresh auto`, `--user` (default: your user name), `--password` (default:
-none), `--locale en-US`, `--keyboard 0409:00000409`, `--edition iot|enterprise`,
+none), `--locale en-US`, `--keyboard 0409:00000409`, `--edition iot|enterprise|pro`,
 `--no-gpu-driver`, `--start`.
+
+**Editions.** `iot` (the default) and `enterprise` come from the Windows 11
+Enterprise LTSC 2024 ISO. `pro` comes from Microsoft's Windows 11 ISO
+(`Win11_25H2_English_x64.iso` from microsoft.com/software-download/windows11,
+or the consumer or business editions' ISO), which holds several editions:
+Setup installs the one named *Windows 11 Pro*. Pro is installed with
+Microsoft's generic Pro key, which doesn't activate it: Windows runs
+unactivated (a watermark, personalization locked) until you enter your own
+key in Settings > System > Activation. Before making anything, `create`
+reads the ISO's list of editions (a second or so) and stops if the one asked
+for isn't there.
 
 ### The install
 
 The setup ISO holds:
 
-- `autounattend.xml`: Windows Setup's answer file. Image 1 of the media
-  (Enterprise LTSC) onto disk 0, the VM's own empty virtio disk, with
-  Microsoft's published setup key (GVLK) for Enterprise LTSC 2024, a local
-  administrator account, no online-account or privacy screens, the host's
-  time zone when it is a common one.
+- `autounattend.xml`: Windows Setup's answer file. The edition's image
+  (image 1, Enterprise LTSC, of the LTSC media; *Windows 11 Pro* by name on
+  the Windows 11 media) onto disk 0, the VM's own empty virtio disk, with
+  the edition's setup key (Microsoft's published GVLK for Enterprise LTSC
+  2024, the generic key for Pro), a local administrator account, no
+  online-account or privacy screens, the host's time zone when it is a
+  common one, and no BitLocker device encryption (see Data safety).
 - `$WinPEDriver$/`: viostor, NetKVM, vioserial, viorng from virtio-win
   0.1.302. Setup loads drivers from that folder on any drive.
 - `lyon/firstlogon.ps1`, run once at the first logon:
   1. installs the viogpu3d GPU driver with `pnputil`;
-  2. installs the generic Windows 11 IoT Enterprise LTSC 2024 key, which turns
-     Enterprise LTSC into IoT Enterprise LTSC at the next start (the media
-     has no IoT image; this key doesn't activate Windows);
+  2. for `iot`, installs the generic Windows 11 IoT Enterprise LTSC 2024 key,
+     which turns Enterprise LTSC into IoT Enterprise LTSC at the next start
+     (the media has no IoT image; this key doesn't activate Windows);
   3. turns off sleep, hibernation and Fast Startup;
   4. installs the QEMU guest agent, last;
   5. restarts Windows once.
@@ -228,3 +242,11 @@ Publisher*. Downloads are pinned by SHA-256.
 - QEMU locks the disk image, so a second QEMU can't open it.
 - A shared folder can never contain or sit inside lyon's or reims-vgpu's
   data, so Windows can't reach a VM's disk image through Z:.
+- No BitLocker device encryption on new VMs (`PreventDeviceEncryption`, set
+  during Setup). Windows 11 24H2 turns it on by itself at the end of Setup;
+  once protected, the disk would open only with the VM's virtual TPM state
+  (`tpm/`), or the recovery key. VMs made before this have it on with
+  protection off (`manage-bde -status C:` in Windows), which keeps the key
+  on the disk unprotected, so nothing is lost with `tpm/`, unless
+  something (signing in with a Microsoft account, for one) turns protection
+  on.

@@ -10,16 +10,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::assets::{self, GuestDrivers};
-
-/// Microsoft's published KMS client setup key (GVLK) for Windows 11
-/// Enterprise LTSC 2024. It selects the edition during Setup and does not
-/// activate anything.
-pub const ENTERPRISE_LTSC_2024_SETUP_KEY: &str = "M7XTQ-FN8P6-TTKYV-9D4CC-J462D";
-
-/// Generic (non-activating) key for Windows 11 IoT Enterprise LTSC 2024. The
-/// Enterprise LTSC media has no IoT image; this key, installed at first
-/// logon, turns Enterprise LTSC into IoT Enterprise LTSC at the next start.
-pub const IOT_ENTERPRISE_LTSC_2024_KEY: &str = "KBN8V-HFGQ4-MGXVD-347P6-PDQGT";
+use crate::edition::Edition;
 
 pub struct SetupOptions<'a> {
     pub computer_name: &'a str,
@@ -28,9 +19,9 @@ pub struct SetupOptions<'a> {
     pub locale: &'a str,
     pub keyboard: &'a str,
     pub time_zone: Option<&'a str>,
-    /// Key installed at first logon to pick the final edition (None keeps
-    /// Enterprise LTSC).
-    pub edition_key: Option<&'a str>,
+    /// The edition: its image and key for Setup, and a key the first logon
+    /// installs if it changes after Setup.
+    pub edition: Edition,
     pub install_gpu_driver: bool,
 }
 
@@ -109,6 +100,8 @@ pub fn autounattend(o: &SetupOptions) -> String {
     let locale = xml_escape(o.locale);
     let keyboard = xml_escape(o.keyboard);
     let name = xml_escape(o.computer_name);
+    let (image_key, image) = o.edition.image();
+    let setup_key = o.edition.setup_key();
     let tz = o
         .time_zone
         .map(|t| format!("\n      <TimeZone>{}</TimeZone>", xml_escape(t)))
@@ -144,20 +137,31 @@ pub fn autounattend(o: &SetupOptions) -> String {
       <ImageInstall>
         <OSImage>
           <InstallFrom>
-            <MetaData wcm:action="add"><Key>/IMAGE/INDEX</Key><Value>1</Value></MetaData>
+            <MetaData wcm:action="add"><Key>{image_key}</Key><Value>{image}</Value></MetaData>
           </InstallFrom>
           <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>
         </OSImage>
       </ImageInstall>
       <UserData>
         <AcceptEula>true</AcceptEula>
-        <ProductKey><Key>{ENTERPRISE_LTSC_2024_SETUP_KEY}</Key><WillShowUI>OnError</WillShowUI></ProductKey>
+        <ProductKey><Key>{setup_key}</Key><WillShowUI>OnError</WillShowUI></ProductKey>
       </UserData>
     </component>
   </settings>
   <settings pass="specialize">
     <component name="Microsoft-Windows-Shell-Setup" {a}>
       <ComputerName>{name}</ComputerName>{tz}
+    </component>
+    <component name="Microsoft-Windows-Deployment" {a}>
+      <RunSynchronous>
+        <!-- No BitLocker device encryption, which Windows 11 24H2 turns on by
+             itself at the end of Setup: it would tie the disk to the VM's
+             virtual TPM, and lose it with the TPM's state. -->
+        <RunSynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Path>reg add HKLM\SYSTEM\CurrentControlSet\Control\BitLocker /v PreventDeviceEncryption /t REG_DWORD /d 1 /f</Path>
+        </RunSynchronousCommand>
+      </RunSynchronous>
     </component>
   </settings>
   <settings pass="oobeSystem">
@@ -214,12 +218,13 @@ Step 'Installing the viogpu3d GPU driver (Microsoft-signed)' {
     } else {
         ""
     };
-    let edition = match o.edition_key {
+    let edition = match o.edition.first_logon_key() {
         Some(key) => format!(
             r#"
-Step 'Installing the edition key (IoT Enterprise LTSC after the next start)' {{
+Step 'Installing the edition key ({} after the next start)' {{
   cscript //nologo "$env:SystemRoot\System32\slmgr.vbs" /ipk {}
 }}"#,
+            o.edition.label(),
             ps_single_quote(key)
         ),
         None => String::new(),
@@ -310,6 +315,7 @@ pub fn windows_time_zone() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edition::{ENTERPRISE_LTSC_2024_SETUP_KEY, IOT_ENTERPRISE_LTSC_2024_KEY, PRO_SETUP_KEY};
 
     fn opts() -> SetupOptions<'static> {
         SetupOptions {
@@ -319,7 +325,7 @@ mod tests {
             locale: "en-US",
             keyboard: "0409:00000409",
             time_zone: Some("W. Europe Standard Time"),
-            edition_key: Some(IOT_ENTERPRISE_LTSC_2024_KEY),
+            edition: Edition::Iot,
             install_gpu_driver: true,
         }
     }
@@ -331,6 +337,8 @@ mod tests {
         assert!(x.contains("<DiskID>0</DiskID>"));
         assert!(x.contains("<TimeZone>W. Europe Standard Time</TimeZone>"));
         assert!(x.contains(ENTERPRISE_LTSC_2024_SETUP_KEY));
+        assert!(x.contains("<Key>/IMAGE/INDEX</Key><Value>1</Value>"));
+        assert!(x.contains("PreventDeviceEncryption"));
         // One <unattend> root, balanced settings.
         assert_eq!(x.matches("<settings ").count(), x.matches("</settings>").count());
     }
@@ -347,5 +355,15 @@ mod tests {
         // A step's braces come through the format! escaping single.
         assert!(s.contains("if (Test-Path (Join-Path $media 'tools\\vk-pacing\\install.ps1')) {\n"));
         assert_eq!(s.matches('{').count(), s.matches('}').count());
+    }
+
+    #[test]
+    fn pro_by_name_and_key_without_a_second_key() {
+        let o = SetupOptions { edition: Edition::Pro, ..opts() };
+        let x = autounattend(&o);
+        assert!(x.contains("<Key>/IMAGE/NAME</Key><Value>Windows 11 Pro</Value>"));
+        assert!(x.contains(PRO_SETUP_KEY) && !x.contains(ENTERPRISE_LTSC_2024_SETUP_KEY));
+        let s = first_logon(&o);
+        assert!(!s.contains("slmgr"));
     }
 }

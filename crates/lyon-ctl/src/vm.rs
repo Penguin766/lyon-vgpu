@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use crate::assets;
+use crate::edition::Edition;
 use crate::config::{
     AudioSettings, DisplayKind, DisplaySettings, GpuSettings, InstallState, VmConfig,
     refresh_label,
@@ -43,7 +44,7 @@ pub struct CreateOptions {
     pub password: String,
     pub locale: String,
     pub keyboard: String,
-    pub iot_edition: bool,
+    pub edition: Edition,
     pub gpu_driver: bool,
 }
 
@@ -61,6 +62,7 @@ pub fn create(paths: &Paths, o: &CreateOptions) -> Result<()> {
     for tool in ["xorriso", "7z", "openssl", "curl", "swtpm"] {
         which(tool).with_context(|| format!("{tool} is needed; install it first"))?;
     }
+    crate::edition::check_installer(&iso, o.edition)?;
     check_host_stack(paths)?;
 
     let drivers = assets::guest_drivers(paths)?;
@@ -99,7 +101,7 @@ pub fn create(paths: &Paths, o: &CreateOptions) -> Result<()> {
                 locale: &o.locale,
                 keyboard: &o.keyboard,
                 time_zone: tz,
-                edition_key: o.iot_edition.then_some(unattend::IOT_ENTERPRISE_LTSC_2024_KEY),
+                edition: o.edition,
                 install_gpu_driver: o.gpu_driver,
             },
         )?;
@@ -143,7 +145,7 @@ pub fn create(paths: &Paths, o: &CreateOptions) -> Result<()> {
             );
             say!(
                 "  Windows 11 {} for user {:?}{}",
-                if o.iot_edition { "IoT Enterprise LTSC" } else { "Enterprise LTSC" },
+                o.edition.label(),
                 o.user,
                 if o.password.is_empty() { " (no password)" } else { "" }
             );

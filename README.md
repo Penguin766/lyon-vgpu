@@ -24,6 +24,7 @@ cargo install --path crates/lyon-ctl    # the CLI: create, start, stop, view, â€
 cargo install --path crates/lyon-view   # the VM's window, started by lyon-ctl
 lyon-ctl doctor
 lyon-ctl create win11 --start           # unattended Windows 11 LTSC install
+lyon-ctl create win11pro --edition pro --start   # or Pro, from Microsoft's Windows 11 ISO
 ```
 
 See [docs/lyon-ctl.md](docs/lyon-ctl.md) for the commands and the window's

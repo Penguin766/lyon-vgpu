@@ -3,6 +3,7 @@
 mod assets;
 mod config;
 mod doctor;
+mod edition;
 mod form;
 mod paths;
 mod qmp;
@@ -39,14 +40,17 @@ enum Edition {
     Iot,
     /// Windows 11 Enterprise LTSC 2024
     Enterprise,
+    /// Windows 11 Pro, from Microsoft's Windows 11 ISO
+    Pro,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create a VM and its unattended Windows 11 LTSC install
+    /// Create a VM and its unattended Windows 11 install
     Create {
         name: String,
-        /// Windows 11 (Enterprise / IoT Enterprise) LTSC ISO; default: the one in ~/Downloads
+        /// The installer: the Windows 11 Enterprise LTSC ISO (iot, enterprise)
+        /// or Windows 11 ISO (pro); default: the edition's one in ~/Downloads
         #[arg(long)]
         iso: Option<PathBuf>,
         #[arg(long, default_value_t = 8)]
@@ -219,7 +223,11 @@ fn run() -> Result<()> {
                 password,
                 locale,
                 keyboard,
-                iot_edition: matches!(edition, Edition::Iot),
+                edition: match edition {
+                    Edition::Iot => edition::Edition::Iot,
+                    Edition::Enterprise => edition::Edition::Enterprise,
+                    Edition::Pro => edition::Edition::Pro,
+                },
                 gpu_driver: !no_gpu_driver,
             };
             vm::create(&paths, &new.options()?)?;
