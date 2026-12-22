@@ -45,6 +45,7 @@ function Try-It($what, [scriptblock]$body) {
 '''
 
 # param() has to come first in a script.
+# PowerShell names ignore case: $T is the folder, so a timing goes in $span.
 RW_PS1 = 'param([int]$Reads = 3)\n' + COMMON + r'''
 Try-It 'list' { $n = (Get-ChildItem -Recurse $T).Count; if ($n -lt 4) { throw "$n entries" } }
 Try-It 'read' { if ((Get-Content "$T\Hello.txt") -ne 'hello from the host') { throw 'wrong text' } }
@@ -55,15 +56,15 @@ for ($i = 1; $i -le $Reads; $i++) {
   Try-It "1 GiB read $i" { $h = (Get-FileHash "$T\big.bin" -ErrorAction Stop).Hash; if ($h -ne $want) { throw "hash $h" } }
 }
 Remove-Item C:\lyon-tests\virtiofs\big-copy.bin -ErrorAction SilentlyContinue
-$t = Measure-Command { Copy-Item "$T\big.bin" C:\lyon-tests\virtiofs\big-copy.bin -ErrorAction Stop }
-"info copy from Z: $([math]::Round(1024 / $t.TotalSeconds)) MB/s"
-$t = Measure-Command { Copy-Item C:\lyon-tests\virtiofs\big-copy.bin "$T\from-windows.bin" -ErrorAction Stop }
-"info copy to Z: $([math]::Round(1024 / $t.TotalSeconds)) MB/s"
+$span = Measure-Command { Copy-Item "$T\big.bin" C:\lyon-tests\virtiofs\big-copy.bin -ErrorAction Stop }
+"info copy from Z: $([math]::Round(1024 / $span.TotalSeconds)) MB/s"
+$span = Measure-Command { Copy-Item C:\lyon-tests\virtiofs\big-copy.bin "$T\from-windows.bin" -ErrorAction Stop }
+"info copy to Z: $([math]::Round(1024 / $span.TotalSeconds)) MB/s"
 Remove-Item C:\lyon-tests\virtiofs\big-copy.bin -ErrorAction SilentlyContinue
 Try-It 'write' { 'written from Windows ✓' | Out-File -Encoding utf8 -LiteralPath "$T\Sub Folder\Wrïtten.txt" -ErrorAction Stop }
 Try-It 'folder and rename' { New-Item -ItemType Directory "$T\NewDir" -ErrorAction Stop | Out-Null; Rename-Item "$T\NewDir" "$T\RenamedDir" -ErrorAction Stop }
-$t = Measure-Command { 1..500 | ForEach-Object { Set-Content "$T\RenamedDir\f$_.txt" $_ -ErrorAction Stop } }
-"info 500 small files written in $([math]::Round($t.TotalSeconds, 1)) s"
+$span = Measure-Command { 1..500 | ForEach-Object { Set-Content "$T\RenamedDir\f$_.txt" $_ -ErrorAction Stop } }
+"info 500 small files written in $([math]::Round($span.TotalSeconds, 1)) s"
 Try-It 'list 500' { $n = (Get-ChildItem "$T\RenamedDir").Count; if ($n -ne 500) { throw "$n files" } }
 '''
 
@@ -160,6 +161,9 @@ def main():
         _, out = vm.run_in_session('virtiofs-rw', rf'powershell -NoProfile -ExecutionPolicy Bypass -File {GDIR}\rw.ps1 -Reads {reads}',
                                    wait=600 + 30 * reads)
         lines += out.splitlines()
+        if not any('list 500' in l for l in lines):  # the script stopped: show why
+            lines.append('FAIL the Windows script stopped early:')
+            lines += ['info   ' + l for l in out.splitlines()[-8:] if l.strip()]
         vm.put(FRESH_PS1, rf'{GDIR}\fresh.ps1')
         for _ in range(3):
             _, out = vm.exec(rf'powershell -NoProfile -ExecutionPolicy Bypass -File {GDIR}\fresh.ps1 -Want {want}', 300)
