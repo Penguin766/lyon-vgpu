@@ -1,0 +1,99 @@
+From 6bd42b5b44851d818a6bdd2c9905c8206e5c7d6d Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Tue, 13 Oct 2026 10:42:13 -0700
+Subject: [PATCH 06/18] virtio-gpu: initialise popped control commands in one
+ helper
+
+virtio_gpu_process_cmdq() reads cmd->suspended and cmd->deferred for every
+device, but each handle_ctrl loop reset the per-command state on its own.
+fdaf37123a fixed the GL loop for deferred; the rutabaga loop still set only
+vq, error and finished, so its commands carried leftover g_malloc bytes in
+both flags and could be parked at the queue head or dropped without a
+response.
+
+Move the reset into virtio_gpu_ctrl_cmd_init() and call it from all three
+loops, so a new per-command flag is initialised in one place.
+
+Assisted-by: Claude:claude-opus-5-5
+[lyon: without cmd->deferred, which comes from UTM's deferred unmap that
+QEMU 11's MAP_FIXED blob mapping makes unnecessary]
+(cherry picked from commit 6079181be28bdd896097d259d78ffd45117d5bb5)
+---
+ hw/display/virtio-gpu-gl.c       |  5 +----
+ hw/display/virtio-gpu-rutabaga.c |  4 +---
+ hw/display/virtio-gpu.c          |  5 +----
+ include/hw/virtio/virtio-gpu.h   | 11 +++++++++++
+ 4 files changed, 14 insertions(+), 11 deletions(-)
+
+diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
+index cd24286fca2..008a7f690cd 100644
+--- a/hw/display/virtio-gpu-gl.c
++++ b/hw/display/virtio-gpu-gl.c
+@@ -76,10 +76,7 @@ static void virtio_gpu_gl_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+ 
+     cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     while (cmd) {
+-        cmd->vq = vq;
+-        cmd->error = 0;
+-        cmd->finished = false;
+-        cmd->suspended = false;
++        virtio_gpu_ctrl_cmd_init(cmd, vq);
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     }
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+index 1312a67d701..4051c0f4a39 100644
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -1084,9 +1084,7 @@ static void virtio_gpu_rutabaga_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+ 
+     cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     while (cmd) {
+-        cmd->vq = vq;
+-        cmd->error = 0;
+-        cmd->finished = false;
++        virtio_gpu_ctrl_cmd_init(cmd, vq);
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     }
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+index 73f67835354..cbf51c6a5c3 100644
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -1336,10 +1336,7 @@ static void virtio_gpu_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+ 
+     cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     while (cmd) {
+-        cmd->vq = vq;
+-        cmd->error = 0;
+-        cmd->finished = false;
+-        cmd->suspended = false;
++        virtio_gpu_ctrl_cmd_init(cmd, vq);
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     }
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index c8efc9d94ea..35ef547cda3 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -160,6 +160,17 @@ struct virtio_gpu_ctrl_command {
+     QTAILQ_ENTRY(virtio_gpu_ctrl_command) next;
+ };
+ 
++/* virtqueue_pop() does not zero the element, so every popper must reset
++ * the per-command state that virtio_gpu_process_cmdq() reads. */
++static inline void virtio_gpu_ctrl_cmd_init(struct virtio_gpu_ctrl_command *cmd,
++                                            VirtQueue *vq)
++{
++    cmd->vq = vq;
++    cmd->error = 0;
++    cmd->finished = false;
++    cmd->suspended = false;
++}
++
+ struct VirtIOGPUBase {
+     VirtIODevice parent_obj;
+ 
+-- 
+2.56.1
+

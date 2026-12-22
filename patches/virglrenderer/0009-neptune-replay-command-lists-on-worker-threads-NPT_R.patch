@@ -1,0 +1,1967 @@
+From 96a2fe9e5b7017fa50b4eec337ada6648d4418be Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 21:50:55 +0100
+Subject: [PATCH] neptune: replay command lists on worker threads
+ (NPT_RING_EXEC_WORKERS)
+
+With NPT_RING_EXEC_WORKERS=N (and NPT_RING_EXECUTOR=1) the ring
+executor hands each command list's commands to one of N worker threads
+and goes on reading. A list records on the worker of its allocator,
+picked round-robin on first sight; the allocator's own Reset goes
+there too, and a list Reset onto another allocator moves once its
+earlier commands have run. A list is bound at its Reset, by the
+allocator it is parked on (when its first command arrives, or when an
+ExecuteCommandLists is about to Reset every parked list), or by the
+record a list created open leaves (npt_lazy_list_take_open). A release
+does not unbind it: a guest id can hold several references, since
+QueryInterface answers with the id an interface already has. Object
+creation and queue and fence Signal/Wait run on the executor at once
+(unless a release of a reusable id is still on a worker);
+ExecuteCommandLists, descriptor writes and anything else wait for
+every worker first. The ring's done position is held back until the
+workers have caught up. NPT_RING_EXEC_STATS=1 adds an EXEC-ROUTE line
+(commands per worker, waits and what caused them);
+NPT_RING_EXEC_DEBUG=1 prints the binding history of lists that ran
+unbound.
+
+Off by default. FSR3 (no vsync, default GPU power profile): 48.8 fps
+with two workers against 67.9 with none, with no list unbound and the
+commands split evenly. Sampled with none, the executor spends about 5%
+of its time in vkd3d-proton's recording and the rest in its own
+per-command cost and waiting, so handing commands over costs more than
+it saves, and the GPU, fed later and in bursts, clocks lower
+(RasterShadow 3.8 -> 7.2 ms). lyon-d3dtest passes. Tests: five more in
+test_neptune_ring_exec, which runs them with two workers.
+---
+ src/neptune/npt_context.c      |  23 +
+ src/neptune/npt_context.h      |  36 ++
+ src/neptune/npt_lazy_list.c    | 129 ++++-
+ src/neptune/npt_ring_exec.c    | 932 +++++++++++++++++++++++++++++++--
+ tests/test_neptune_ring_exec.c | 530 ++++++++++++++++++-
+ 5 files changed, 1606 insertions(+), 44 deletions(-)
+
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index dfd36135..d73cbb95 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -935,6 +935,29 @@ npt_context_identity_of_id(struct npt_context *ctx, uint64_t id)
+    return identity;
+ }
+ 
++void *
++npt_context_identity_of_pointer(void *obj)
++{
++   return obj ? npt_object_identity_of(obj) : NULL;
++}
++
++npt_object_type
++npt_context_object_type(struct npt_context *ctx, uint64_t id)
++{
++   npt_object_type type = 0;
++   if (!id || !ctx || !ctx->object_table)
++      return 0;
++   mtx_lock(&ctx->object_mutex);
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
++   if (entry && entry->data) {
++      const struct npt_object *e = entry->data;
++      if (!e->pending)
++         type = e->type;
++   }
++   mtx_unlock(&ctx->object_mutex);
++   return type;
++}
++
+ void
+ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+ {
+diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
+index bab8531e..7cc435aa 100644
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -87,6 +87,7 @@ struct npt_resource {
+ };
+ 
+ #define NPT_LAZY_LIST_MAX 64
++#define NPT_OPEN_LIST_MAX 128
+ 
+ struct npt_lazy_list {
+    void *list;          /* as CreateCommandList returned it (riid) */
+@@ -181,6 +182,15 @@ struct npt_context {
+     * without it on every command, so the common case costs one load. */
+    struct npt_lazy_list lazy_lists[NPT_LAZY_LIST_MAX];
+    _Atomic uint32_t lazy_list_count;
++   /* With ring executors: command lists created open (not parked), by
++    * identity, and the identity of the allocator they record on (a key
++    * only, no reference), until an executor routes them
++    * (npt_lazy_list_take_open).  Under object_mutex. */
++   struct {
++      void *identity;
++      void *allocator;
++   } open_lists[NPT_OPEN_LIST_MAX];
++   _Atomic uint32_t open_list_count;
+    /* Ring threads blocked in a lookup on an id another ring has yet to
+     * register; registration broadcasts when nonzero.  Both under
+     * object_mutex. */
+@@ -485,6 +495,32 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id);
+ void
+ npt_context_unregister_object(struct npt_context *ctx, uint64_t id);
+ 
++/* The COM identity (IUnknown) of an interface pointer. */
++void *
++npt_context_identity_of_pointer(void *obj);
++
++/* The type `id` is registered as, or 0. */
++npt_object_type
++npt_context_object_type(struct npt_context *ctx, uint64_t id);
++
++/* The allocator a parked list (by its identity) will Reset onto when
++ * first used, with a reference the caller releases; NULL when it has no
++ * pending Reset. */
++void *
++npt_lazy_list_pending_allocator(struct npt_context *ctx, const void *list_identity);
++
++/* The identity of the allocator a list created open (by identity)
++ * records on, taken out of the record: a key, not to be dereferenced.
++ * NULL if no list was created open at that identity since the last take. */
++void *
++npt_lazy_list_take_open(struct npt_context *ctx, const void *list_identity);
++
++/* The parked lists (identities) and the allocators they will Reset onto,
++ * at most `max`; each allocator with a reference the caller releases. */
++uint32_t
++npt_lazy_list_parked(struct npt_context *ctx, void **identities, void **allocators,
++                     uint32_t max);
++
+ /* -1 if `id` names no object; otherwise 1 if `pred` holds for `id` or
+  * any id of the same COM identity, else 0.  `pred` runs under the
+  * object mutex. */
+diff --git a/src/neptune/npt_lazy_list.c b/src/neptune/npt_lazy_list.c
+index 8a596540..7cd6f764 100644
+--- a/src/neptune/npt_lazy_list.c
++++ b/src/neptune/npt_lazy_list.c
+@@ -97,6 +97,46 @@ npt_lazy_list_can_park(struct npt_context *ctx, uint32_t type,
+              8 < NPT_LAZY_LIST_MAX;
+ }
+ 
++void *
++npt_lazy_list_pending_allocator(struct npt_context *ctx, const void *list_identity)
++{
++   if (!list_identity ||
++       !atomic_load_explicit(&ctx->lazy_list_count, memory_order_acquire))
++      return NULL;
++   void *allocator = NULL;
++   mtx_lock(&ctx->object_mutex);
++   for (uint32_t i = 0; i < NPT_LAZY_LIST_MAX && !allocator; i++) {
++      if (ctx->lazy_lists[i].list && ctx->lazy_lists[i].identity == list_identity)
++         allocator = ctx->lazy_lists[i].allocator;
++   }
++   /* The entry's own reference goes when it is taken. */
++   if (allocator)
++      npt_com_add_ref(allocator);
++   mtx_unlock(&ctx->object_mutex);
++   return allocator;
++}
++
++uint32_t
++npt_lazy_list_parked(struct npt_context *ctx, void **identities, void **allocators,
++                     uint32_t max)
++{
++   uint32_t n = 0;
++   if (!atomic_load_explicit(&ctx->lazy_list_count, memory_order_acquire))
++      return 0;
++   mtx_lock(&ctx->object_mutex);
++   for (uint32_t i = 0; i < NPT_LAZY_LIST_MAX && n < max; i++) {
++      const struct npt_lazy_list *e = &ctx->lazy_lists[i];
++      if (!e->list)
++         continue;
++      identities[n] = e->identity;
++      allocators[n] = e->allocator;
++      npt_com_add_ref(e->allocator);
++      n++;
++   }
++   mtx_unlock(&ctx->object_mutex);
++   return n;
++}
++
+ void
+ npt_lazy_list_forget_ring(struct npt_context *ctx, struct npt_ring *ring)
+ {
+@@ -165,14 +205,80 @@ npt_lazy_materialize(struct npt_lazy_list *e)
+    npt_lazy_drop(e);
+ }
+ 
++/* Record (allocator) or forget (NULL) the allocator a new list at this
++ * identity records on, for a ring executor's routing: a list created at
++ * the address of a freed one must not inherit where that one recorded. */
++static void
++npt_lazy_note_open(struct npt_context *ctx, void *identity, void *allocator)
++{
++   if (!identity || !npt_ring_exec_enabled())
++      return;
++   bool stored = !allocator;
++   /* A key only: the allocator may go before the list is routed. */
++   allocator = allocator ? npt_lazy_identity_of(allocator) : NULL;
++   mtx_lock(&ctx->object_mutex);
++   for (uint32_t i = 0; i < NPT_OPEN_LIST_MAX; i++) {
++      if (ctx->open_lists[i].identity == identity) {
++         ctx->open_lists[i].identity = NULL;
++         ctx->open_lists[i].allocator = NULL;
++         atomic_fetch_sub_explicit(&ctx->open_list_count, 1, memory_order_relaxed);
++         break;
++      }
++   }
++   for (uint32_t i = 0; i < NPT_OPEN_LIST_MAX && !stored; i++) {
++      if (!ctx->open_lists[i].identity) {
++         ctx->open_lists[i].identity = identity;
++         ctx->open_lists[i].allocator = allocator;
++         atomic_fetch_add_explicit(&ctx->open_list_count, 1, memory_order_release);
++         stored = true;
++      }
++   }
++   mtx_unlock(&ctx->object_mutex);
++   if (!stored) {
++      static bool warned;
++      if (!warned) {
++         warned = true;
++         npt_log("lazy lists: more than %u lists created open and never used",
++                 NPT_OPEN_LIST_MAX);
++      }
++   }
++}
++
++void *
++npt_lazy_list_take_open(struct npt_context *ctx, const void *list_identity)
++{
++   if (!list_identity ||
++       !atomic_load_explicit(&ctx->open_list_count, memory_order_acquire))
++      return NULL;
++   void *allocator = NULL;
++   mtx_lock(&ctx->object_mutex);
++   for (uint32_t i = 0; i < NPT_OPEN_LIST_MAX; i++) {
++      if (ctx->open_lists[i].identity == list_identity) {
++         allocator = ctx->open_lists[i].allocator;
++         ctx->open_lists[i].identity = NULL;
++         ctx->open_lists[i].allocator = NULL;
++         atomic_fetch_sub_explicit(&ctx->open_list_count, 1, memory_order_relaxed);
++         break;
++      }
++   }
++   mtx_unlock(&ctx->object_mutex);
++   return allocator;
++}
++
+ static HRESULT
+-npt_lazy_create_original(struct npt_command_ID3D12Device_CreateCommandList *args,
++npt_lazy_create_original(struct npt_context *ctx,
++                         struct npt_command_ID3D12Device_CreateCommandList *args,
+                          PFN_ID3D12Device_CreateCommandList original)
+ {
+    npt_lazy_ahead_sync();
+-   return original(args->_self, args->nodeMask, args->type,
+-                   args->pCommandAllocator, args->pInitialState, args->riid,
+-                   args->ppCommandList);
++   const HRESULT hr = original(args->_self, args->nodeMask, args->type,
++                               args->pCommandAllocator, args->pInitialState, args->riid,
++                               args->ppCommandList);
++   if (!NPT_FAILED(hr) && args->ppCommandList && *args->ppCommandList &&
++       args->pCommandAllocator)
++      npt_lazy_note_open(ctx, npt_lazy_identity_of(*args->ppCommandList),
++                         args->pCommandAllocator);
++   return hr;
+ }
+ 
+ HRESULT
+@@ -186,12 +292,12 @@ npt_override_ID3D12Device_CreateCommandList(
+    if (!npt_lazy_lists_enabled() || !args->ppCommandList ||
+        !args->pCommandAllocator || !args->riid ||
+        args->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+-      return npt_lazy_create_original(args, original);
++      return npt_lazy_create_original(ctx, args, original);
+ 
+    void *dev4 = NULL;
+    if (NPT_FAILED(npt_com_query_interface(args->_self, &NPT_IID_ID3D12Device4,
+                                           &dev4)) || !dev4)
+-      return npt_lazy_create_original(args, original);
++      return npt_lazy_create_original(ctx, args, original);
+    PFN_ID3D12Device4_CreateCommandList1 create1 =
+       NPT_COM_VTBL_FUNC(PFN_ID3D12Device4_CreateCommandList1,
+                         npt_com_vtable(dev4),
+@@ -201,13 +307,13 @@ npt_override_ID3D12Device_CreateCommandList(
+                         D3D12_COMMAND_LIST_FLAG_NONE, args->riid, &list);
+    npt_com_release(dev4);
+    if (NPT_FAILED(hr) || !list)
+-      return npt_lazy_create_original(args, original);
++      return npt_lazy_create_original(ctx, args, original);
+ 
+    void *gfx = NULL;
+    if (NPT_FAILED(npt_com_query_interface(list, &NPT_IID_ID3D12GraphicsCommandList,
+                                           &gfx)) || !gfx) {
+       npt_com_release(list);
+-      return npt_lazy_create_original(args, original);
++      return npt_lazy_create_original(ctx, args, original);
+    }
+ 
+    struct npt_lazy_list e = {
+@@ -236,6 +342,8 @@ npt_override_ID3D12Device_CreateCommandList(
+    }
+    mtx_unlock(&ctx->object_mutex);
+ 
++   /* Its identity names this list now, whatever list it named before. */
++   npt_lazy_note_open(ctx, e.identity, parked ? NULL : e.allocator);
+    if (!parked) {
+       /* Table full: Reset now, as CreateCommandList would have. */
+       npt_lazy_ahead_sync();
+@@ -349,4 +457,9 @@ npt_lazy_list_fini(struct npt_context *ctx)
+       }
+    }
+    atomic_store_explicit(&ctx->lazy_list_count, 0, memory_order_relaxed);
++   for (uint32_t i = 0; i < NPT_OPEN_LIST_MAX; i++) {
++      ctx->open_lists[i].identity = NULL;
++      ctx->open_lists[i].allocator = NULL;
++   }
++   atomic_store_explicit(&ctx->open_list_count, 0, memory_order_relaxed);
+ }
+diff --git a/src/neptune/npt_ring_exec.c b/src/neptune/npt_ring_exec.c
+index ecddb35e..e8e58c3c 100644
+--- a/src/neptune/npt_ring_exec.c
++++ b/src/neptune/npt_ring_exec.c
+@@ -91,6 +91,38 @@ static const char *const npt_ring_exec_why_name[NPT_EXEC_WHY_COUNT] = {
+ };
+ 
+ #define NPT_EXEC_SYNC_TYPES 16
++#define NPT_EXEC_MAX_WORKERS 8
++/* Where the main executor sends a command (npt_ring_exec_route). */
++#define NPT_EXEC_ROUTE_MAIN    (-1)  /* run here at once */
++#define NPT_EXEC_ROUTE_BARRIER (-2)  /* run here once the workers are idle */
++/* Guest-id -> worker cache of the router, direct-mapped. */
++#define NPT_EXEC_ROUTE_CACHE 64
++
++struct npt_ring_exec;
++
++/* A worker of the main executor (NPT_RING_EXEC_WORKERS): replays the
++ * commands of the lists bound to it, in the order the main executor
++ * hands them over.  Its queue holds copies, one producer (the main
++ * executor), one consumer (the worker). */
++struct npt_ring_exec_worker {
++   struct npt_ring_exec *exec;
++   uint32_t idx;
++   uint8_t *buf;
++   uint32_t size;
++   uint32_t mask;
++   atomic_uint wpos;
++   atomic_uint rpos;
++   /* Entries handed over and not yet run. */
++   atomic_uint pending;
++   mtx_t mutex;
++   cnd_t cond;
++   atomic_bool sleeping;
++   thrd_t thread;
++   bool started;
++   struct npt_cs_decoder decoder;
++   struct npt_cs_encoder encoder;
++   struct npt_dispatch_context dispatch;
++};
+ 
+ /* Decode-thread counters, logged once a second with NPT_RING_EXEC_STATS=1. */
+ struct npt_ring_exec_stats {
+@@ -104,6 +136,19 @@ struct npt_ring_exec_stats {
+    uint32_t sync_other;
+ };
+ 
++/* Main-executor counters (NPT_RING_EXEC_STATS), logged by the main
++ * executor once a second. */
++struct npt_ring_exec_route_stats {
++   uint64_t start_ns;
++   uint32_t routed[NPT_EXEC_MAX_WORKERS];
++   uint32_t main, barriers, barrier_waits, rebind_waits, unbound, early_binds;
++   uint32_t unbound_type[8], unbound_count[8];
++   uint64_t barrier_ns;
++   uint32_t barrier_type[NPT_EXEC_SYNC_TYPES];
++   uint32_t barrier_count[NPT_EXEC_SYNC_TYPES];
++   uint32_t barrier_other;
++};
++
+ struct npt_ring_exec {
+    struct npt_ring *ring;
+    struct npt_context *ctx;
+@@ -145,6 +190,47 @@ struct npt_ring_exec {
+ 
+    bool stats_on;
+    struct npt_ring_exec_stats stats;
++
++   /* Workers (0: the main executor runs everything itself). */
++   uint32_t worker_count;
++   struct npt_ring_exec_worker workers[NPT_EXEC_MAX_WORKERS];
++   /* Entries handed to workers and not yet run, all workers together, and
++    * how many of them are COM_RELEASEs. */
++   atomic_uint outstanding;
++   atomic_uint worker_releases;
++   /* Set once the main executor has stopped: workers stop when empty. */
++   atomic_bool workers_stop;
++   /* The main executor waits on cond for a worker (room, idle). */
++   atomic_bool main_waiting;
++   /* Main executor only: list identity -> worker + 1, allocator
++    * identity -> worker + 1, the guest-id cache, the next allocator's
++    * worker. */
++   struct hash_table *list_worker;
++   struct hash_table *alloc_worker;
++   struct {
++      uint64_t id;
++      int8_t worker;
++   } route_cache[NPT_EXEC_ROUTE_CACHE];
++   uint32_t next_worker;
++   /* A done position held back while workers run (main executor only),
++    * and whether there is one, for drain and idle: set before the entry's
++    * rpos is published, cleared once the position is. */
++   /* NPT_RING_EXEC_DEBUG=1 (main executor only): the latest binding
++    * events, and how many unbound lists have been reported. */
++   bool debug;
++   struct {
++      char kind;
++      int8_t worker;
++      uint64_t id;
++      const void *identity;
++      uint32_t type;
++   } dbg[1024];
++   uint32_t dbg_n, dbg_reports;
++   uint64_t dbg_reported[32];
++   bool have_pending_done;
++   uint32_t pending_done;
++   atomic_bool done_pending;
++   struct npt_ring_exec_route_stats route_stats;
+ };
+ 
+ static void
+@@ -452,6 +538,66 @@ npt_ring_exec_wake_producer(struct npt_ring_exec *exec)
+    }
+ }
+ 
++/* Wake whoever waits on cond for progress: the producer, the main
++ * executor waiting on its workers, or the main executor asleep with a
++ * done position to publish.  The caller has just made progress with a
++ * full barrier (an atomic read-modify-write, or a fence). */
++static void
++npt_ring_exec_wake_waiters(struct npt_ring_exec *exec)
++{
++   atomic_thread_fence(memory_order_seq_cst);
++   if (atomic_load_explicit(&exec->producer_waiting, memory_order_relaxed) ||
++       atomic_load_explicit(&exec->main_waiting, memory_order_relaxed) ||
++       atomic_load_explicit(&exec->consumer_sleeping, memory_order_relaxed)) {
++      mtx_lock(&exec->mutex);
++      cnd_broadcast(&exec->cond);
++      mtx_unlock(&exec->mutex);
++   }
++}
++
++/* Main executor: block until `pred` holds. */
++static void
++npt_ring_exec_main_wait(struct npt_ring_exec *exec,
++                        bool (*pred)(const struct npt_ring_exec *, uint32_t),
++                        uint32_t arg)
++{
++   for (uint32_t i = 0; i < 64; i++) {
++      if (pred(exec, arg))
++         return;
++      thrd_yield();
++   }
++   mtx_lock(&exec->mutex);
++   atomic_store_explicit(&exec->main_waiting, true, memory_order_relaxed);
++   atomic_thread_fence(memory_order_seq_cst);
++   while (!pred(exec, arg))
++      npt_cnd_wait_rel_ns(&exec->cond, &exec->mutex, 1000ull * 1000);
++   atomic_store_explicit(&exec->main_waiting, false, memory_order_relaxed);
++   mtx_unlock(&exec->mutex);
++}
++
++static bool
++npt_ring_exec_workers_idle(const struct npt_ring_exec *exec, uint32_t unused)
++{
++   (void)unused;
++   return !atomic_load_explicit(&exec->outstanding, memory_order_acquire);
++}
++
++static bool
++npt_ring_exec_worker_idle(const struct npt_ring_exec *exec, uint32_t w)
++{
++   return !atomic_load_explicit(&exec->workers[w].pending, memory_order_acquire);
++}
++
++static bool
++npt_ring_exec_worker_has_room(const struct npt_ring_exec *exec, uint32_t arg)
++{
++   const struct npt_ring_exec_worker *wk = &exec->workers[arg & 0xFF];
++   const uint32_t need = arg >> 8;
++   const uint32_t w = atomic_load_explicit(&wk->wpos, memory_order_relaxed);
++   const uint32_t r = atomic_load_explicit(&wk->rpos, memory_order_acquire);
++   return wk->size - (w - r) >= need;
++}
++
+ /* Producer: block until `pred` holds, spinning briefly first.  With
+  * `until_fatal`, also give up once the context is fatal. */
+ static void
+@@ -484,7 +630,9 @@ npt_ring_exec_has_room(const struct npt_ring_exec *exec, uint32_t need)
+ static bool
+ npt_ring_exec_reached(const struct npt_ring_exec *exec, uint32_t target)
+ {
+-   return atomic_load_explicit(&exec->rpos, memory_order_acquire) == target;
++   return atomic_load_explicit(&exec->rpos, memory_order_acquire) == target &&
++          !atomic_load_explicit(&exec->outstanding, memory_order_acquire) &&
++          !atomic_load_explicit(&exec->done_pending, memory_order_acquire);
+ }
+ 
+ bool
+@@ -498,7 +646,9 @@ bool
+ npt_ring_exec_idle(const struct npt_ring_exec *exec)
+ {
+    return atomic_load_explicit(&exec->rpos, memory_order_acquire) ==
+-          atomic_load_explicit(&exec->wpos, memory_order_relaxed);
++             atomic_load_explicit(&exec->wpos, memory_order_relaxed) &&
++          !atomic_load_explicit(&exec->outstanding, memory_order_acquire) &&
++          !atomic_load_explicit(&exec->done_pending, memory_order_acquire);
+ }
+ 
+ void
+@@ -583,33 +733,581 @@ npt_ring_exec_push(struct npt_ring_exec *exec, const void *cmd, uint32_t size,
+    return true;
+ }
+ 
+-/* Consumer: wait for an entry.  False once told to stop with nothing
+- * queued. */
++/* ---------------------------------------------------------------------- */
++/* Routing to workers                                                     */
++/* ---------------------------------------------------------------------- */
++
++static bool
++npt_ring_exec_iface_is_list(uint16_t iface)
++{
++   switch (iface) {
++   case NPT_IFACE_ID_ID3D12CommandList:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList1:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList2:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList3:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList4:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList5:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList6:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList7:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList8:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList9:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList10:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Commands the main executor may run while workers still record lists
++ * handed to them earlier: they create objects nothing queued can name, or
++ * order GPU work against ExecuteCommandLists, which waits for the workers
++ * anyway.  Not descriptor writes: a list reads RTV, DSV and clear-UAV
++ * descriptors as it records. */
++static bool
++npt_ring_exec_main_safe(uint32_t type)
++{
++   if ((type >> 24) != 255)
++      return false;
++   const uint16_t iface = (uint16_t)((type >> 8) & 0xFFFFu);
++   const uint32_t m = type & 0xFFu;
++   switch (iface) {
++   case NPT_IFACE_ID_ID3D12Device:
++      return m == NPT_METHOD_ID3D12Device_CreateCommandAllocator ||
++             m == NPT_METHOD_ID3D12Device_CreateCommandQueue ||
++             m == NPT_METHOD_ID3D12Device_CreateGraphicsPipelineState ||
++             m == NPT_METHOD_ID3D12Device_CreateComputePipelineState ||
++             m == NPT_METHOD_ID3D12Device_CreateRootSignature ||
++             m == NPT_METHOD_ID3D12Device_CreateDescriptorHeap ||
++             m == NPT_METHOD_ID3D12Device_CreateCommandSignature ||
++             m == NPT_METHOD_ID3D12Device_CreateCommittedResource ||
++             m == NPT_METHOD_ID3D12Device_CreateHeap ||
++             m == NPT_METHOD_ID3D12Device_CreatePlacedResource ||
++             m == NPT_METHOD_ID3D12Device_CreateReservedResource ||
++             m == NPT_METHOD_ID3D12Device_CreateFence ||
++             m == NPT_METHOD_ID3D12Device_CreateQueryHeap;
++   case NPT_IFACE_ID_ID3D12Device2:
++      return m == NPT_METHOD_ID3D12Device2_CreatePipelineState;
++   case NPT_IFACE_ID_ID3D12Device4:
++      return m == NPT_METHOD_ID3D12Device4_CreateCommittedResource1 ||
++             m == NPT_METHOD_ID3D12Device4_CreateHeap1 ||
++             m == NPT_METHOD_ID3D12Device4_CreateReservedResource1 ||
++             m == NPT_METHOD_ID3D12Device4_CreateCommandList1;
++   case NPT_IFACE_ID_ID3D12Device8:
++      return m == NPT_METHOD_ID3D12Device8_CreateCommittedResource2 ||
++             m == NPT_METHOD_ID3D12Device8_CreatePlacedResource1;
++   case NPT_IFACE_ID_ID3D12Device9:
++      return m == NPT_METHOD_ID3D12Device9_CreateCommandQueue1;
++   case NPT_IFACE_ID_ID3D12Device10:
++      return m == NPT_METHOD_ID3D12Device10_CreateCommittedResource3 ||
++             m == NPT_METHOD_ID3D12Device10_CreatePlacedResource2 ||
++             m == NPT_METHOD_ID3D12Device10_CreateReservedResource2;
++   case NPT_IFACE_ID_ID3D12CommandQueue:
++      return m == NPT_METHOD_ID3D12CommandQueue_Signal ||
++             m == NPT_METHOD_ID3D12CommandQueue_Wait;
++   case NPT_IFACE_ID_ID3D12Fence:
++      return m == NPT_METHOD_ID3D12Fence_Signal ||
++             m == NPT_METHOD_ID3D12Fence_SetEventOnCompletion;
++   default:
++      return false;
++   }
++}
++
++static bool npt_ring_exec_other_id(void *data, uint64_t id);
++
++/* Kinds: R bound at Reset, r Reset left unbound, P bound by its parked
++ * allocator, E bound early (parked), X unbound at a release, K kept at a
++ * release, A allocator Reset. */
++static void
++npt_ring_exec_dbg(struct npt_ring_exec *exec, char kind, uint64_t id, const void *identity,
++                  int w, uint32_t type)
++{
++   if (!exec->debug)
++      return;
++   const uint32_t i = exec->dbg_n++ % 1024;
++   exec->dbg[i].kind = kind;
++   exec->dbg[i].worker = (int8_t)w;
++   exec->dbg[i].id = id;
++   exec->dbg[i].identity = identity;
++   exec->dbg[i].type = type;
++}
++
++static void
++npt_ring_exec_dbg_unbound(struct npt_ring_exec *exec, uint64_t id, const void *identity,
++                          uint32_t type)
++{
++   if (!exec->debug || exec->dbg_reports >= 32)
++      return;
++   for (uint32_t i = 0; i < exec->dbg_reports; i++)
++      if (exec->dbg_reported[i] == id)
++         return;
++   exec->dbg_reported[exec->dbg_reports++] = id;
++   npt_log("EXEC-DEBUG unbound list %" PRIu64 " identity %p type %u cmd %08x lazy=%u "
++           "lists=%u ids-of-identity-other=%d",
++           id, identity, (unsigned)npt_context_object_type(exec->ctx, id), type,
++           atomic_load(&exec->ctx->lazy_list_count), exec->list_worker->entries,
++           npt_context_any_identity_id(exec->ctx, id, npt_ring_exec_other_id, &id));
++   const uint32_t n = MIN2(exec->dbg_n, 1024u);
++   int shown = 0;
++   for (uint32_t k = 0; k < n && shown < 12; k++) {
++      const uint32_t i = (exec->dbg_n - 1 - k) % 1024;
++      if (exec->dbg[i].identity != identity && exec->dbg[i].id != id)
++         continue;
++      npt_log("EXEC-DEBUG   -%u %c id %" PRIu64 " identity %p w%d cmd %08x", k,
++              exec->dbg[i].kind, exec->dbg[i].id, exec->dbg[i].identity,
++              exec->dbg[i].worker, exec->dbg[i].type);
++      shown++;
++   }
++}
++
++static void
++npt_ring_exec_cache_clear(struct npt_ring_exec *exec)
++{
++   memset(exec->route_cache, 0, sizeof(exec->route_cache));
++}
++
++/* The worker that replays what is recorded on this allocator: every list
++ * Reset onto it and its own Reset, so that they keep their order. */
++static int
++npt_ring_exec_alloc_worker(struct npt_ring_exec *exec, void *alloc_identity)
++{
++   if (!alloc_identity)
++      return NPT_EXEC_ROUTE_BARRIER;
++   struct hash_entry *he = _mesa_hash_table_search(exec->alloc_worker, alloc_identity);
++   if (he)
++      return (int)(uintptr_t)he->data - 1;
++   const int w = (int)(exec->next_worker++ % exec->worker_count);
++   _mesa_hash_table_insert(exec->alloc_worker, alloc_identity, (void *)(uintptr_t)(w + 1));
++   return w;
++}
++
++/* Bind a list (by identity) to worker `w`.  Its commands still queued on
++ * another worker run first. */
++static void
++npt_ring_exec_bind(struct npt_ring_exec *exec, void *list_identity, int w)
++{
++   struct hash_entry *he = _mesa_hash_table_search(exec->list_worker, list_identity);
++   if (he) {
++      const int old = (int)(uintptr_t)he->data - 1;
++      if (old == w)
++         return;
++      if (!npt_ring_exec_worker_idle(exec, (uint32_t)old)) {
++         if (exec->stats_on)
++            exec->route_stats.rebind_waits++;
++         npt_ring_exec_main_wait(exec, npt_ring_exec_worker_idle, (uint32_t)old);
++      }
++      he->data = (void *)(uintptr_t)(w + 1);
++   } else {
++      _mesa_hash_table_insert(exec->list_worker, list_identity, (void *)(uintptr_t)(w + 1));
++   }
++   npt_ring_exec_cache_clear(exec);
++}
++
++static int
++npt_ring_exec_list_route(struct npt_ring_exec *exec, uint64_t list_id,
++                         const uint8_t *cmd, uint32_t cmd_size, bool is_reset)
++{
++   struct npt_context *ctx = exec->ctx;
++   const uint32_t slot = (uint32_t)(list_id % NPT_EXEC_ROUTE_CACHE);
++
++   if (is_reset) {
++      /* ID3D12GraphicsCommandList::Reset(allocator, initial state). */
++      uint64_t alloc_id;
++      if (cmd_size < sizeof(struct npt_command_header) + sizeof(alloc_id))
++         return NPT_EXEC_ROUTE_BARRIER;
++      memcpy(&alloc_id, cmd + sizeof(struct npt_command_header), sizeof(alloc_id));
++      void *li = npt_context_identity_of_id(ctx, list_id);
++      const int w = npt_ring_exec_alloc_worker(exec, npt_context_identity_of_id(ctx, alloc_id));
++      if (!li || w < 0) {
++         npt_ring_exec_dbg(exec, 'r', list_id, li, w, (uint32_t)alloc_id);
++         return NPT_EXEC_ROUTE_BARRIER;
++      }
++      npt_ring_exec_dbg(exec, 'R', list_id, li, w, (uint32_t)alloc_id);
++      /* The Reset says where it records from now on. */
++      npt_lazy_list_take_open(ctx, li);
++      npt_ring_exec_bind(exec, li, w);
++      exec->route_cache[slot].id = list_id;
++      exec->route_cache[slot].worker = (int8_t)w;
++      return w;
++   }
++
++   if (!list_id)
++      return NPT_EXEC_ROUTE_BARRIER;
++   if (exec->route_cache[slot].id == list_id)
++      return exec->route_cache[slot].worker;
++
++   void *li = npt_context_identity_of_id(ctx, list_id);
++   if (!li)
++      return NPT_EXEC_ROUTE_BARRIER;
++   int w;
++   /* A list parked closed (npt_lazy_list.c) Resets onto its allocator at
++    * its first command: it belongs with that allocator, whatever an older
++    * list at the same address was bound to. */
++   void *alloc = npt_lazy_list_pending_allocator(ctx, li);
++   void *alloc_identity = NULL;
++   if (alloc) {
++      alloc_identity = npt_context_identity_of_pointer(alloc);
++      npt_com_release(alloc);
++   } else {
++      /* Not parked: a list created open since this identity was last
++       * routed records on the allocator it was created with. */
++      alloc_identity = npt_lazy_list_take_open(ctx, li);
++   }
++   if (alloc_identity) {
++      w = npt_ring_exec_alloc_worker(exec, alloc_identity);
++      if (w < 0)
++         return NPT_EXEC_ROUTE_BARRIER;
++      npt_ring_exec_dbg(exec, 'P', list_id, li, w, 0);
++      npt_ring_exec_bind(exec, li, w);
++   } else {
++      struct hash_entry *he = _mesa_hash_table_search(exec->list_worker, li);
++      if (!he) {
++         if (exec->stats_on) {
++            struct npt_ring_exec_route_stats *s = &exec->route_stats;
++            struct npt_command_header h;
++            memcpy(&h, cmd, sizeof(h));
++            s->unbound++;
++            npt_ring_exec_dbg_unbound(exec, list_id, li, h.cmd_type);
++            for (int i = 0; i < 8; i++) {
++               if (!s->unbound_count[i] || s->unbound_type[i] == h.cmd_type) {
++                  s->unbound_type[i] = h.cmd_type;
++                  s->unbound_count[i]++;
++                  break;
++               }
++            }
++         }
++         return NPT_EXEC_ROUTE_BARRIER;
++      }
++      w = (int)(uintptr_t)he->data - 1;
++   }
++   exec->route_cache[slot].id = list_id;
++   exec->route_cache[slot].worker = (int8_t)w;
++   return w;
++}
++
++static void
++npt_ring_exec_bind_parked(struct npt_ring_exec *exec, uint64_t id)
++{
++   void *li = npt_context_identity_of_id(exec->ctx, id);
++   void *alloc = li ? npt_lazy_list_pending_allocator(exec->ctx, li) : NULL;
++   if (!alloc)
++      return;
++   const int w = npt_ring_exec_alloc_worker(exec, npt_context_identity_of_pointer(alloc));
++   npt_com_release(alloc);
++   if (w < 0)
++      return;
++   npt_ring_exec_dbg(exec, 'E', id, li, w, 1);
++   npt_ring_exec_bind(exec, li, w);
++   if (exec->stats_on)
++      exec->route_stats.early_binds++;
++}
++
++/* ExecuteCommandLists Resets every parked list the ring has passed (see
++ * npt_lazy_list_before_command), whatever list a later command records
++ * into: bind them all to their allocators' workers first.  A parked list
++ * is alive and its allocator fixed, so binding one early is harmless. */
++static void
++npt_ring_exec_bind_all_parked(struct npt_ring_exec *exec)
++{
++   void *identities[64], *allocators[64];
++   const uint32_t n = npt_lazy_list_parked(exec->ctx, identities, allocators, 64);
++   for (uint32_t i = 0; i < n; i++) {
++      const int w = npt_ring_exec_alloc_worker(
++         exec, npt_context_identity_of_pointer(allocators[i]));
++      npt_com_release(allocators[i]);
++      if (w < 0 || !identities[i])
++         continue;
++      struct hash_entry *he = _mesa_hash_table_search(exec->list_worker, identities[i]);
++      if (he && (int)(uintptr_t)he->data - 1 == w)
++         continue;
++      npt_ring_exec_dbg(exec, 'E', 0, identities[i], w, 0);
++      npt_ring_exec_bind(exec, identities[i], w);
++      if (exec->stats_on)
++         exec->route_stats.early_binds++;
++   }
++}
++
++static bool
++npt_ring_exec_other_id(void *data, uint64_t id)
++{
++   return id != *(const uint64_t *)data;
++}
++
++/* Where the main executor sends this command. */
++static int
++npt_ring_exec_route(struct npt_ring_exec *exec, const uint8_t *cmd, uint32_t cmd_size)
++{
++   struct npt_command_header hdr;
++   memcpy(&hdr, cmd, sizeof(hdr));
++   const uint32_t type = hdr.cmd_type;
++
++   if ((type >> 24) == 255) {
++      const uint16_t iface = (uint16_t)((type >> 8) & 0xFFFFu);
++      if (npt_ring_exec_iface_is_list(iface))
++         return npt_ring_exec_list_route(exec, hdr.object_id, cmd, cmd_size,
++                                         iface == NPT_IFACE_ID_ID3D12GraphicsCommandList &&
++                                         (type & 0xFFu) == NPT_METHOD_ID3D12GraphicsCommandList_Reset);
++      if (iface == NPT_IFACE_ID_ID3D12CommandAllocator &&
++          (type & 0xFFu) == NPT_METHOD_ID3D12CommandAllocator_Reset)
++         return npt_ring_exec_alloc_worker(
++            exec, npt_context_identity_of_id(exec->ctx, hdr.object_id));
++      /* Another interface on a list parked closed (SetName through
++       * ID3D12Object, say) runs its pending Reset: bind it to that
++       * allocator's worker first, as its first list command would have. */
++      if (atomic_load_explicit(&exec->ctx->lazy_list_count, memory_order_acquire)) {
++         if (iface == NPT_IFACE_ID_ID3D12CommandQueue &&
++             (type & 0xFFu) == NPT_METHOD_ID3D12CommandQueue_ExecuteCommandLists)
++            npt_ring_exec_bind_all_parked(exec);
++         else
++            npt_ring_exec_bind_parked(exec, hdr.object_id);
++      }
++      return npt_ring_exec_main_safe(type) ? NPT_EXEC_ROUTE_MAIN : NPT_EXEC_ROUTE_BARRIER;
++   }
++
++   if (type == npt_ring_exec_release_cmd) {
++      npt_ring_exec_cache_clear(exec);
++      void *identity = npt_context_identity_of_id(exec->ctx, hdr.object_id);
++      if (!identity)
++         return NPT_EXEC_ROUTE_BARRIER;
++      /* A bound list, whatever interface this id names it by: after its
++       * own commands, on its worker.  The binding stays: a guest id can
++       * hold several references (QueryInterface answers with the id an
++       * interface already has), so a release need not end the list, and a
++       * list created later at the same address is rebound by its Reset,
++       * its parked allocator or its record as created open. */
++      struct hash_entry *he = _mesa_hash_table_search(exec->list_worker, identity);
++      if (he) {
++         const int w = (int)(uintptr_t)he->data - 1;
++         npt_ring_exec_dbg(exec, 'K', hdr.object_id, identity, w, 0);
++         return w;
++      }
++      /* An allocator: on its worker.  Its mapping stays, since another id
++       * may keep it alive, and a stale one only picks a worker. */
++      if (npt_context_object_type(exec->ctx, hdr.object_id) ==
++          NPT_OBJECT_TYPE_ID3D12COMMANDALLOCATOR) {
++         he = _mesa_hash_table_search(exec->alloc_worker, identity);
++         return he ? (int)(uintptr_t)he->data - 1 : NPT_EXEC_ROUTE_MAIN;
++      }
++      return NPT_EXEC_ROUTE_BARRIER;
++   }
++   return NPT_EXEC_ROUTE_BARRIER;
++}
++
++/* ---------------------------------------------------------------------- */
++/* Running entries                                                        */
++/* ---------------------------------------------------------------------- */
++
++static void
++npt_ring_exec_entry_released(struct npt_ring_exec *exec,
++                             const struct npt_ring_exec_entry *e)
++{
++   if (!e->pad)
++      return;
++   struct npt_command_header hdr;
++   memcpy(&hdr, e + 1, sizeof(hdr));
++   npt_ring_exec_note_release(exec, hdr.object_id, -1);
++   atomic_fetch_sub_explicit(&exec->releases_queued, 1, memory_order_release);
++}
++
++static void
++npt_ring_exec_run(struct npt_ring_exec *exec, struct npt_cs_decoder *dec,
++                  struct npt_cs_encoder *enc, struct npt_dispatch_context *dispatch,
++                  const struct npt_ring_exec_entry *e)
++{
++   /* After a fatal error the queue is only drained. */
++   if (e->cmd_size && !exec->ctx->cs_fatal_error) {
++      npt_cs_decoder_set_buffer_stream(dec, e + 1, e->cmd_size);
++      npt_context_dispatch_one_command(exec->ctx, dispatch, dec, enc);
++      npt_cs_decoder_reset(dec);
++   }
++   npt_ring_exec_entry_released(exec, e);
++}
++
++/* Main executor: copy the entry to worker `w`'s queue. */
++static void
++npt_ring_exec_hand_over(struct npt_ring_exec *exec, uint32_t w,
++                        const struct npt_ring_exec_entry *e)
++{
++   struct npt_ring_exec_worker *wk = &exec->workers[w];
++   const uint32_t align = sizeof(struct npt_ring_exec_entry);
++   const uint32_t need = (uint32_t)((align + e->cmd_size + align - 1) & ~(align - 1));
++   uint32_t wp = atomic_load_explicit(&wk->wpos, memory_order_relaxed);
++   const uint32_t contiguous = wk->size - (wp & wk->mask);
++   const uint32_t room = contiguous < need ? contiguous + need : need;
++   if (!npt_ring_exec_worker_has_room(exec, (room << 8) | w))
++      npt_ring_exec_main_wait(exec, npt_ring_exec_worker_has_room, (room << 8) | w);
++   if (contiguous < need) {
++      struct npt_ring_exec_entry *pad = (struct npt_ring_exec_entry *)(wk->buf + (wp & wk->mask));
++      pad->size = contiguous;
++      pad->end = NPT_RING_EXEC_PAD_END;
++      pad->cmd_size = 0;
++      pad->pad = 0;
++      wp += contiguous;
++   }
++   struct npt_ring_exec_entry *d = (struct npt_ring_exec_entry *)(wk->buf + (wp & wk->mask));
++   d->size = need;
++   d->end = e->end;
++   d->cmd_size = e->cmd_size;
++   d->pad = e->pad;
++   memcpy(d + 1, e + 1, e->cmd_size);
++   /* Counted before it is visible, so an idle check never misses it. */
++   atomic_fetch_add_explicit(&wk->pending, 1, memory_order_relaxed);
++   atomic_fetch_add_explicit(&exec->outstanding, 1, memory_order_relaxed);
++   if (e->pad)
++      atomic_fetch_add_explicit(&exec->worker_releases, 1, memory_order_relaxed);
++   atomic_store_explicit(&wk->wpos, wp + need, memory_order_release);
++   atomic_thread_fence(memory_order_seq_cst);
++   if (atomic_load_explicit(&wk->sleeping, memory_order_relaxed)) {
++      mtx_lock(&wk->mutex);
++      cnd_signal(&wk->cond);
++      mtx_unlock(&wk->mutex);
++   }
++}
++
++static void
++npt_ring_exec_note_barrier(struct npt_ring_exec *exec, uint32_t cmd_type)
++{
++   struct npt_ring_exec_route_stats *s = &exec->route_stats;
++   s->barriers++;
++   for (int i = 0; i < NPT_EXEC_SYNC_TYPES; i++) {
++      if (s->barrier_count[i] && s->barrier_type[i] == cmd_type) {
++         s->barrier_count[i]++;
++         return;
++      }
++      if (!s->barrier_count[i]) {
++         s->barrier_type[i] = cmd_type;
++         s->barrier_count[i] = 1;
++         return;
++      }
++   }
++   s->barrier_other++;
++}
++
++static void
++npt_ring_exec_route_stats_maybe_log(struct npt_ring_exec *exec)
++{
++   struct npt_ring_exec_route_stats *s = &exec->route_stats;
++   const uint64_t now = npt_profile_now_ns();
++   if (!s->start_ns) {
++      s->start_ns = now;
++      return;
++   }
++   if (now - s->start_ns < 1000ull * 1000 * 1000)
++      return;
++   char routed[256];
++   int n = 0;
++   for (uint32_t i = 0; i < exec->worker_count; i++)
++      n += snprintf(routed + n, sizeof(routed) - n, " w%u=%u", i, s->routed[i]);
++   char types[512];
++   int m = 0;
++   for (int i = 0; i < NPT_EXEC_SYNC_TYPES && m < (int)sizeof(types) - 32; i++) {
++      if (s->barrier_count[i])
++         m += snprintf(types + m, sizeof(types) - m, " %08x=%u", s->barrier_type[i],
++                       s->barrier_count[i]);
++   }
++   types[m] = 0;
++   char ub[256];
++   int u = 0;
++   for (int i = 0; i < 8 && s->unbound_count[i]; i++)
++      u += snprintf(ub + u, sizeof(ub) - u, " %08x=%u", s->unbound_type[i],
++                    s->unbound_count[i]);
++   ub[u] = 0;
++   npt_log("EXEC-ROUTE ring %" PRIu64 ":%s main=%u barriers=%u waited=%u "
++           "total=%" PRIu64 "us rebind-waits=%u unbound=%u (%s) early-binds=%u "
++           "lists=%u allocators=%u | barrier:%s other=%u",
++           exec->ring->id, routed, s->main, s->barriers, s->barrier_waits,
++           s->barrier_ns / 1000, s->rebind_waits, s->unbound, ub, s->early_binds,
++           exec->list_worker->entries, exec->alloc_worker->entries, types,
++           s->barrier_other);
++   memset(s, 0, sizeof(*s));
++   s->start_ns = now;
++}
++
++/* Main executor: everything handed to workers has run; publish the done
++ * position held back meanwhile. */
++static void
++npt_ring_exec_settle(struct npt_ring_exec *exec)
++{
++   if (!exec->have_pending_done)
++      return;
++   if (atomic_load_explicit(&exec->outstanding, memory_order_acquire))
++      npt_ring_exec_main_wait(exec, npt_ring_exec_workers_idle, 0);
++   exec->have_pending_done = false;
++   npt_ring_on_done(exec->ring, exec->pending_done);
++   atomic_store_explicit(&exec->done_pending, false, memory_order_release);
++   npt_ring_exec_wake_producer(exec);
++}
++
++static void
++npt_ring_exec_main_dispatch(struct npt_ring_exec *exec, const struct npt_ring_exec_entry *e)
++{
++   if (exec->ctx->cs_fatal_error || !exec->worker_count) {
++      npt_ring_exec_run(exec, &exec->decoder, &exec->encoder, &exec->dispatch, e);
++      return;
++   }
++   const uint8_t *cmd = (const uint8_t *)(e + 1);
++   int w = npt_ring_exec_route(exec, cmd, e->cmd_size);
++   /* A create may reuse the guest id of an object whose release a worker
++    * is yet to run. */
++   if (w == NPT_EXEC_ROUTE_MAIN &&
++       atomic_load_explicit(&exec->worker_releases, memory_order_acquire))
++      w = NPT_EXEC_ROUTE_BARRIER;
++   if (w >= 0) {
++      npt_ring_exec_hand_over(exec, (uint32_t)w, e);
++      if (exec->stats_on)
++         exec->route_stats.routed[w]++;
++      return;
++   }
++   if (w == NPT_EXEC_ROUTE_BARRIER) {
++      struct npt_command_header hdr;
++      memcpy(&hdr, cmd, sizeof(hdr));
++      if (exec->stats_on)
++         npt_ring_exec_note_barrier(exec, hdr.cmd_type);
++      if (atomic_load_explicit(&exec->outstanding, memory_order_acquire)) {
++         const uint64_t t0 = exec->stats_on ? npt_profile_now_ns() : 0;
++         npt_ring_exec_main_wait(exec, npt_ring_exec_workers_idle, 0);
++         if (exec->stats_on) {
++            exec->route_stats.barrier_waits++;
++            exec->route_stats.barrier_ns += npt_profile_now_ns() - t0;
++         }
++      }
++      /* What waits on the done position (ExecuteCommandLists' check of
++       * lists created ahead among them) sees everything before this. */
++      npt_ring_exec_settle(exec);
++   } else if (exec->stats_on) {
++      exec->route_stats.main++;
++   }
++   npt_ring_exec_run(exec, &exec->decoder, &exec->encoder, &exec->dispatch, e);
++}
++
+ static bool
++npt_ring_exec_main_has_work(const struct npt_ring_exec *exec, uint32_t r)
++{
++   return atomic_load_explicit(&exec->wpos, memory_order_acquire) != r ||
++          atomic_load_explicit(&exec->stop, memory_order_acquire) ||
++          (exec->have_pending_done &&
++           !atomic_load_explicit(&exec->outstanding, memory_order_acquire));
++}
++
++/* Main executor: wait for an entry, a stop, or the workers to settle a
++ * held-back done position. */
++static void
+ npt_ring_exec_wait_work(struct npt_ring_exec *exec, uint32_t r)
+ {
+    /* The decode thread pushes in bursts: a short spin catches the next
+     * command of one without a futex round trip. */
+    for (uint32_t i = 0; i < 256; i++) {
+-      if (atomic_load_explicit(&exec->wpos, memory_order_acquire) != r)
+-         return true;
+-      if (atomic_load_explicit(&exec->stop, memory_order_acquire))
+-         return false;
++      if (npt_ring_exec_main_has_work(exec, r))
++         return;
+       thrd_yield();
+    }
+    mtx_lock(&exec->mutex);
+    atomic_store_explicit(&exec->consumer_sleeping, true, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+-   bool have = false;
+-   for (;;) {
+-      have = atomic_load_explicit(&exec->wpos, memory_order_acquire) != r;
+-      if (have || atomic_load_explicit(&exec->stop, memory_order_acquire))
+-         break;
++   while (!npt_ring_exec_main_has_work(exec, r))
+       npt_cnd_wait_rel_ns(&exec->cond, &exec->mutex, 100ull * 1000 * 1000);
+-   }
+    atomic_store_explicit(&exec->consumer_sleeping, false, memory_order_relaxed);
+    mtx_unlock(&exec->mutex);
+-   return have;
+ }
+ 
+ static int
+@@ -626,26 +1324,35 @@ npt_ring_exec_thread(void *arg)
+ 
+    uint32_t r = atomic_load_explicit(&exec->rpos, memory_order_relaxed);
+    for (;;) {
+-      if (atomic_load_explicit(&exec->wpos, memory_order_acquire) == r &&
+-          !npt_ring_exec_wait_work(exec, r))
+-         break;
++      if (atomic_load_explicit(&exec->wpos, memory_order_acquire) == r) {
++         if (exec->have_pending_done &&
++             !atomic_load_explicit(&exec->outstanding, memory_order_acquire)) {
++            npt_ring_exec_settle(exec);
++            continue;
++         }
++         if (atomic_load_explicit(&exec->stop, memory_order_acquire)) {
++            npt_ring_exec_settle(exec);
++            break;
++         }
++         npt_ring_exec_wait_work(exec, r);
++         continue;
++      }
+ 
+       const struct npt_ring_exec_entry *e = npt_ring_exec_entry_at(exec, r);
+       if (e->end != NPT_RING_EXEC_PAD_END) {
+-         /* After a fatal error the queue is only drained. */
+-         if (e->cmd_size && !exec->ctx->cs_fatal_error) {
+-            npt_cs_decoder_set_buffer_stream(&exec->decoder, e + 1, e->cmd_size);
+-            npt_context_dispatch_one_command(exec->ctx, &exec->dispatch,
+-                                             &exec->decoder, &exec->encoder);
+-            npt_cs_decoder_reset(&exec->decoder);
++         if (e->cmd_size)
++            npt_ring_exec_main_dispatch(exec, e);
++         if (!atomic_load_explicit(&exec->outstanding, memory_order_acquire)) {
++            exec->have_pending_done = false;
++            npt_ring_on_done(ring, e->end);
++            atomic_store_explicit(&exec->done_pending, false, memory_order_release);
++         } else {
++            exec->have_pending_done = true;
++            exec->pending_done = e->end;
++            atomic_store_explicit(&exec->done_pending, true, memory_order_relaxed);
+          }
+-         if (e->pad) {
+-            struct npt_command_header hdr;
+-            memcpy(&hdr, e + 1, sizeof(hdr));
+-            npt_ring_exec_note_release(exec, hdr.object_id, -1);
+-            atomic_fetch_sub_explicit(&exec->releases_queued, 1, memory_order_release);
+-         }
+-         npt_ring_on_done(ring, e->end);
++         if (exec->stats_on && exec->worker_count)
++            npt_ring_exec_route_stats_maybe_log(exec);
+       }
+       r += e->size;
+       atomic_store_explicit(&exec->rpos, r, memory_order_release);
+@@ -654,6 +1361,145 @@ npt_ring_exec_thread(void *arg)
+    return 0;
+ }
+ 
++static int
++npt_ring_exec_worker_thread(void *arg)
++{
++   struct npt_ring_exec_worker *wk = arg;
++   struct npt_ring_exec *exec = wk->exec;
++   char name[16];
++   snprintf(name, sizeof(name), "npt-work%u-%u", wk->idx, exec->ctx->ctx_id);
++   u_thread_setname(name);
++   npt_ring_set_current(exec->ring);
++
++   uint32_t r = atomic_load_explicit(&wk->rpos, memory_order_relaxed);
++   for (;;) {
++      if (atomic_load_explicit(&wk->wpos, memory_order_acquire) == r) {
++         bool have = false;
++         for (uint32_t i = 0; i < 256 && !have; i++) {
++            have = atomic_load_explicit(&wk->wpos, memory_order_acquire) != r;
++            if (!have) {
++               if (atomic_load_explicit(&exec->workers_stop, memory_order_acquire))
++                  break;
++               thrd_yield();
++            }
++         }
++         if (!have) {
++            mtx_lock(&wk->mutex);
++            atomic_store_explicit(&wk->sleeping, true, memory_order_relaxed);
++            atomic_thread_fence(memory_order_seq_cst);
++            for (;;) {
++               have = atomic_load_explicit(&wk->wpos, memory_order_acquire) != r;
++               if (have || atomic_load_explicit(&exec->workers_stop, memory_order_acquire))
++                  break;
++               npt_cnd_wait_rel_ns(&wk->cond, &wk->mutex, 100ull * 1000 * 1000);
++            }
++            atomic_store_explicit(&wk->sleeping, false, memory_order_relaxed);
++            mtx_unlock(&wk->mutex);
++         }
++         if (!have)
++            break; /* stopped with nothing queued */
++      }
++
++      const struct npt_ring_exec_entry *e =
++         (const struct npt_ring_exec_entry *)(wk->buf + (r & wk->mask));
++      const bool real = e->end != NPT_RING_EXEC_PAD_END;
++      if (real)
++         npt_ring_exec_run(exec, &wk->decoder, &wk->encoder, &wk->dispatch, e);
++      r += e->size;
++      atomic_store_explicit(&wk->rpos, r, memory_order_release);
++      if (real) {
++         if (e->pad)
++            atomic_fetch_sub_explicit(&exec->worker_releases, 1, memory_order_release);
++         atomic_fetch_sub_explicit(&wk->pending, 1, memory_order_acq_rel);
++         /* A full barrier on x86, ordering the counts before the flags. */
++         atomic_fetch_sub_explicit(&exec->outstanding, 1, memory_order_seq_cst);
++         npt_ring_exec_wake_waiters(exec);
++      } else {
++         /* Room freed for a main executor waiting to hand over. */
++         npt_ring_exec_wake_waiters(exec);
++      }
++   }
++   return 0;
++}
++
++static unsigned
++npt_ring_exec_worker_count_env(void)
++{
++   /* Off unless asked for: FSR3 ran at 48.8 fps with two workers against
++    * 67.9 with none.  Replay is bound by this file's own per-command
++    * cost, not by the driver's recording, so handing commands over costs
++    * more than it saves. */
++   const char *v = getenv("NPT_RING_EXEC_WORKERS");
++   if (!v || !v[0])
++      return 0;
++   const long n = strtol(v, NULL, 10);
++   return n < 0 ? 0 : n > NPT_EXEC_MAX_WORKERS ? NPT_EXEC_MAX_WORKERS : (unsigned)n;
++}
++
++static bool
++npt_ring_exec_worker_init(struct npt_ring_exec *exec, uint32_t idx)
++{
++   struct npt_ring_exec_worker *wk = &exec->workers[idx];
++   wk->exec = exec;
++   wk->idx = idx;
++   wk->size = exec->size;
++   wk->mask = wk->size - 1;
++   wk->buf = malloc(wk->size);
++   if (!wk->buf)
++      return false;
++   if (npt_cs_decoder_init(&wk->decoder, &exec->ctx->cs_fatal_error))
++      goto err_decoder;
++   if (npt_cs_encoder_init(&wk->encoder, &exec->ctx->cs_fatal_error))
++      goto err_encoder;
++   wk->dispatch = exec->ctx->dispatch;
++   wk->dispatch.decoder = &wk->decoder;
++   wk->dispatch.encoder = &wk->encoder;
++   if (mtx_init(&wk->mutex, mtx_plain) != thrd_success)
++      goto err_mutex;
++   if (cnd_init(&wk->cond) != thrd_success)
++      goto err_cond;
++   if (thrd_create(&wk->thread, npt_ring_exec_worker_thread, wk) != thrd_success)
++      goto err_thread;
++   wk->started = true;
++   return true;
++
++err_thread:
++   cnd_destroy(&wk->cond);
++err_cond:
++   mtx_destroy(&wk->mutex);
++err_mutex:
++   npt_cs_encoder_fini(&wk->encoder);
++err_encoder:
++   npt_cs_decoder_fini(&wk->decoder);
++err_decoder:
++   free(wk->buf);
++   wk->buf = NULL;
++   return false;
++}
++
++/* After the main executor has stopped: the workers run what they have and
++ * stop. */
++static void
++npt_ring_exec_workers_fini(struct npt_ring_exec *exec)
++{
++   atomic_store_explicit(&exec->workers_stop, true, memory_order_release);
++   for (uint32_t i = 0; i < exec->worker_count; i++) {
++      struct npt_ring_exec_worker *wk = &exec->workers[i];
++      if (!wk->started)
++         continue;
++      mtx_lock(&wk->mutex);
++      cnd_broadcast(&wk->cond);
++      mtx_unlock(&wk->mutex);
++      thrd_join(wk->thread, NULL);
++      cnd_destroy(&wk->cond);
++      mtx_destroy(&wk->mutex);
++      npt_cs_encoder_fini(&wk->encoder);
++      npt_cs_decoder_fini(&wk->decoder);
++      free(wk->buf);
++   }
++   exec->worker_count = 0;
++}
++
+ struct npt_ring_exec *
+ npt_ring_exec_create(struct npt_ring *ring)
+ {
+@@ -664,6 +1510,8 @@ npt_ring_exec_create(struct npt_ring *ring)
+    exec->ctx = ring->context;
+    const char *stats = getenv("NPT_RING_EXEC_STATS");
+    exec->stats_on = stats && stats[0] == '1';
++   const char *debug = getenv("NPT_RING_EXEC_DEBUG");
++   exec->debug = debug && debug[0] == '1';
+    /* Nothing has run past where the decode loop starts reading. */
+    atomic_store_explicit(&ring->done, ring->buffer.cur, memory_order_relaxed);
+ 
+@@ -690,12 +1538,30 @@ npt_ring_exec_create(struct npt_ring *ring)
+       goto err_mutex;
+    if (cnd_init(&exec->cond) != thrd_success)
+       goto err_cond;
++   exec->list_worker = _mesa_pointer_hash_table_create(NULL);
++   exec->alloc_worker = _mesa_pointer_hash_table_create(NULL);
++   if (!exec->list_worker || !exec->alloc_worker)
++      goto err_tables;
++   const unsigned workers = npt_ring_exec_worker_count_env();
++   for (unsigned i = 0; i < workers; i++) {
++      if (!npt_ring_exec_worker_init(exec, i))
++         break;
++      exec->worker_count = i + 1;
++   }
+    if (thrd_create(&exec->thread, npt_ring_exec_thread, exec) != thrd_success)
+       goto err_thread;
+    exec->started = true;
+    return exec;
+ 
+ err_thread:
++   /* The workers stop as soon as they find their queues empty and stop
++    * set. */
++   npt_ring_exec_workers_fini(exec);
++err_tables:
++   if (exec->list_worker)
++      _mesa_hash_table_destroy(exec->list_worker, NULL);
++   if (exec->alloc_worker)
++      _mesa_hash_table_destroy(exec->alloc_worker, NULL);
+    cnd_destroy(&exec->cond);
+ err_cond:
+    mtx_destroy(&exec->mutex);
+@@ -725,6 +1591,10 @@ npt_ring_exec_destroy(struct npt_ring_exec *exec)
+       cnd_broadcast(&exec->cond);
+       mtx_unlock(&exec->mutex);
+       thrd_join(exec->thread, NULL);
++      /* The main executor settled its workers before it stopped. */
++      npt_ring_exec_workers_fini(exec);
++      _mesa_hash_table_destroy(exec->list_worker, NULL);
++      _mesa_hash_table_destroy(exec->alloc_worker, NULL);
+    }
+    cnd_destroy(&exec->cond);
+    mtx_destroy(&exec->mutex);
+diff --git a/tests/test_neptune_ring_exec.c b/tests/test_neptune_ring_exec.c
+index 2d45139e..2446ca99 100644
+--- a/tests/test_neptune_ring_exec.c
++++ b/tests/test_neptune_ring_exec.c
+@@ -6,7 +6,9 @@
+  * own thread and moves the ring's done position behind them; the decode
+  * thread runs QueryInterface and CreateCommandList ahead of it only when
+  * nothing queued can matter to them; a list created ahead stays out of
+- * ExecuteCommandLists until its ring has caught up.  A stand-in ring with
++ * ExecuteCommandLists until its ring has caught up; with workers, lists
++ * replay in parallel, each in order on the worker of its allocator, and
++ * the done position waits for them.  A stand-in ring with
+  * a real executor thread, and fake COM objects for the backend.
+  */
+ 
+@@ -118,14 +120,20 @@ static int lists_made;
+ static struct fake objects[MAX_FAKES];
+ static struct fake device, allocator;
+ 
++static void **created_vtbl = list_vtbl;
++/* When set, the next list created is this object (a new list at the
++ * address of a freed one). */
++static struct fake *next_created;
++
+ static HRESULT NPT_STDMETHODCALLTYPE
+ device_create1(void *self, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
+                D3D12_COMMAND_LIST_FLAGS flags, const IID *riid, void **out)
+ {
+    (void)self; (void)node_mask; (void)type; (void)flags; (void)riid;
+-   struct fake *l = &lists[lists_made++];
++   struct fake *l = next_created ? next_created : &lists[lists_made++];
++   next_created = NULL;
+    memset(l, 0, sizeof(*l));
+-   l->vtbl = (void *const *)list_vtbl;
++   l->vtbl = (void *const *)created_vtbl;
+    atomic_init(&l->refs, 1);
+    *out = l;
+    return 0;
+@@ -278,13 +286,13 @@ create_list_cmd(uint8_t *buf, uint64_t device_id, int32_t type,
+ }
+ 
+ static struct fake *
+-create_list(uint64_t guest_id)
++create_list_type(uint64_t guest_id, D3D12_COMMAND_LIST_TYPE type)
+ {
+    struct npt_command_ID3D12Device_CreateCommandList args;
+    void *out = NULL;
+    memset(&args, 0, sizeof(args));
+    args._self = &device;
+-   args.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
++   args.type = type;
+    args.pCommandAllocator = (ID3D12CommandAllocator *)&allocator;
+    args.riid = &NPT_IID_ID3D12GraphicsCommandList;
+    args.ppCommandList = &out;
+@@ -295,6 +303,12 @@ create_list(uint64_t guest_id)
+    return out;
+ }
+ 
++static struct fake *
++create_list(uint64_t guest_id)
++{
++   return create_list_type(guest_id, D3D12_COMMAND_LIST_TYPE_DIRECT);
++}
++
+ static void
+ execute_command_lists(void)
+ {
+@@ -303,6 +317,206 @@ execute_command_lists(void)
+                                 900);
+ }
+ 
++/* ---------------------------------------------------------------------- */
++/* Recording lists and allocators, for the workers                        */
++/* ---------------------------------------------------------------------- */
++
++enum { EV_RESET, EV_CLOSE, EV_DRAW, EV_ALLOC_RESET, EV_BARRIER, EV_NAME, EV_EXECUTE };
++
++struct ev {
++   int who;
++   int what;
++   uint32_t arg;
++   thrd_t thr;
++};
++
++#define MAX_EVENTS (1 << 15)
++static struct ev evlog[MAX_EVENTS];
++static atomic_int evn;
++static atomic_int in_flight, max_in_flight;
++static atomic_bool draw_hold;
++static struct fake rlists[4], rallocs[2], barrier_obj;
++
++static int
++fake_who(void *self)
++{
++   for (int i = 0; i < 4; i++)
++      if (self == &rlists[i])
++         return 40 + i;
++   for (int i = 0; i < 2; i++)
++      if (self == &rallocs[i])
++         return 11 + i;
++   return 0;
++}
++
++static void
++log_ev(void *self, int what, uint32_t arg)
++{
++   const int i = atomic_fetch_add(&evn, 1);
++   if (i < MAX_EVENTS)
++      evlog[i] = (struct ev){ fake_who(self), what, arg, thrd_current() };
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++rlist_reset(void *self, ID3D12CommandAllocator *a, ID3D12PipelineState *s)
++{
++   (void)s;
++   log_ev(self, EV_RESET, (uint32_t)fake_who(a));
++   return 0;
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++rlist_close(void *self)
++{
++   log_ev(self, EV_CLOSE, 0);
++   return 0;
++}
++
++static void NPT_STDMETHODCALLTYPE
++rlist_draw(void *self, UINT a, UINT b, UINT c2, UINT d)
++{
++   (void)b; (void)c2; (void)d;
++   const int n = atomic_fetch_add(&in_flight, 1) + 1;
++   int m = atomic_load(&max_in_flight);
++   while (n > m && !atomic_compare_exchange_weak(&max_in_flight, &m, n))
++      ;
++   while (atomic_load(&draw_hold))
++      thrd_yield();
++   for (volatile int i = 0; i < 300; i++)
++      ;
++   log_ev(self, EV_DRAW, a);
++   atomic_fetch_sub(&in_flight, 1);
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++rlist_set_name(void *self, const WCHAR *name)
++{
++   (void)name;
++   log_ev(self, EV_NAME, 0);
++   return 0;
++}
++
++static void NPT_STDMETHODCALLTYPE
++rqueue_execute(void *self, UINT n, ID3D12CommandList *const *lists)
++{
++   (void)n; (void)lists;
++   log_ev(self, EV_EXECUTE, n);
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++ralloc_reset(void *self)
++{
++   log_ev(self, EV_ALLOC_RESET, 0);
++   return 0;
++}
++
++static uint32_t NPT_STDMETHODCALLTYPE
++barrier_release(void *self)
++{
++   log_ev(self, EV_BARRIER, 0);
++   return fake_release(self);
++}
++
++static void *rlist_vtbl[NPT_VTBL_ID3D12GraphicsCommandList_DrawInstanced + 1];
++static void *ralloc_vtbl[NPT_VTBL_ID3D12CommandAllocator_Reset + 1];
++static void *barrier_vtbl[3];
++
++static void
++recorders_init(void)
++{
++   rlist_vtbl[0] = ralloc_vtbl[0] = barrier_vtbl[0] = (void *)fake_qi;
++   rlist_vtbl[1] = ralloc_vtbl[1] = barrier_vtbl[1] = (void *)fake_add_ref;
++   rlist_vtbl[2] = ralloc_vtbl[2] = (void *)fake_release;
++   barrier_vtbl[2] = (void *)barrier_release;
++   rlist_vtbl[NPT_VTBL_ID3D12GraphicsCommandList_Reset] = (void *)rlist_reset;
++   rlist_vtbl[NPT_VTBL_ID3D12GraphicsCommandList_Close] = (void *)rlist_close;
++   rlist_vtbl[NPT_VTBL_ID3D12GraphicsCommandList_DrawInstanced] = (void *)rlist_draw;
++   rlist_vtbl[NPT_VTBL_ID3D12Object_SetName] = (void *)rlist_set_name;
++   ralloc_vtbl[NPT_VTBL_ID3D12CommandAllocator_Reset] = (void *)ralloc_reset;
++   for (int i = 0; i < 4; i++) {
++      fake_init(&rlists[i], rlist_vtbl);
++      npt_context_register_object(ctx, 40 + i, &rlists[i],
++                                  NPT_OBJECT_TYPE_ID3D12GRAPHICSCOMMANDLIST);
++   }
++   for (int i = 0; i < 2; i++) {
++      fake_init(&rallocs[i], ralloc_vtbl);
++      npt_context_register_object(ctx, 11 + i, &rallocs[i],
++                                  NPT_OBJECT_TYPE_ID3D12COMMANDALLOCATOR);
++   }
++   fake_init(&barrier_obj, barrier_vtbl);
++   npt_context_register_object(ctx, 100, &barrier_obj, NPT_OBJECT_TYPE_IUNKNOWN);
++   atomic_store(&evn, 0);
++   atomic_store(&in_flight, 0);
++   atomic_store(&max_in_flight, 0);
++   atomic_store(&draw_hold, false);
++}
++
++static uint32_t exec_pos;
++
++static int
++push_cmd(uint32_t type, uint64_t obj, const void *payload, uint32_t payload_size)
++{
++   uint8_t buf[128];
++   struct npt_command_header hdr = {
++      .cmd_type = type,
++      .object_id = obj,
++      .cmd_size = (uint32_t)sizeof(hdr) + payload_size,
++   };
++   memcpy(buf, &hdr, sizeof(hdr));
++   memcpy(buf + sizeof(hdr), payload, payload_size);
++   exec_pos += hdr.cmd_size;
++   return npt_ring_exec_push(the_ring->exec, buf, hdr.cmd_size, exec_pos);
++}
++
++static int
++push_list_reset(uint64_t list, uint64_t alloc)
++{
++   const uint64_t args[2] = { alloc, 0 };
++   return push_cmd(CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                       NPT_METHOD_ID3D12GraphicsCommandList_Reset), list, args, sizeof(args));
++}
++
++static int
++push_draw(uint64_t list, uint32_t seq)
++{
++   const uint32_t args[4] = { seq, 1, 0, 0 };
++   return push_cmd(CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                       NPT_METHOD_ID3D12GraphicsCommandList_DrawInstanced), list, args,
++                   sizeof(args));
++}
++
++static int
++push_close(uint64_t list)
++{
++   return push_cmd(CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                       NPT_METHOD_ID3D12GraphicsCommandList_Close), list, NULL, 0);
++}
++
++static int
++push_alloc_reset(uint64_t alloc)
++{
++   return push_cmd(CMD(NPT_IFACE_ID_ID3D12CommandAllocator,
++                       NPT_METHOD_ID3D12CommandAllocator_Reset), alloc, NULL, 0);
++}
++
++static int
++push_release(uint64_t id)
++{
++   return push_cmd(NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM, NPT_TRANSPORT_COM_RELEASE),
++                   id, NULL, 0);
++}
++
++/* The index of the first event matching, from `from`; -1 if none. */
++static int
++find_ev(int from, int who, int what)
++{
++   const int n = atomic_load(&evn);
++   for (int i = from; i < n; i++)
++      if (evlog[i].who == who && evlog[i].what == what)
++         return i;
++   return -1;
++}
++
+ /* ---------------------------------------------------------------------- */
+ /* Tests                                                                  */
+ /* ---------------------------------------------------------------------- */
+@@ -548,9 +762,310 @@ test_list_created_ahead_waits_for_its_ring(void)
+    return 1;
+ }
+ 
++/* Two lists on two allocators replay at once, each in order on the worker
++ * of its allocator; an allocator's Reset runs there after its lists; a
++ * list Reset onto the other allocator moves to its worker after its own
++ * earlier commands; a barrier waits for both workers. */
++static int
++test_lists_replay_in_parallel(void)
++{
++   EXPECT(setup());
++   recorders_init();
++   exec_pos = 1000;
++   const int n1 = 3000, n2 = 1000;
++   EXPECT(push_list_reset(40, 11));
++   EXPECT(push_list_reset(41, 12));
++   for (int i = 0; i < n1; i++) {
++      EXPECT(push_draw(40, (uint32_t)i));
++      EXPECT(push_draw(41, (uint32_t)i));
++   }
++   EXPECT(push_close(40));
++   EXPECT(push_close(41));
++   EXPECT(push_release(100)); /* waits for the workers */
++   EXPECT(push_alloc_reset(11));
++   EXPECT(push_alloc_reset(12));
++   EXPECT(push_list_reset(40, 12)); /* to allocator 12's worker */
++   for (int i = 0; i < n2; i++)
++      EXPECT(push_draw(40, (uint32_t)(n1 + i)));
++   EXPECT(push_close(40));
++   EXPECT(push_release(40));
++   EXPECT(push_release(41));
++   npt_ring_exec_drain(the_ring->exec);
++   EXPECT(npt_ring_exec_idle(the_ring->exec));
++   EXPECT(npt_ring_load_done(the_ring) == exec_pos);
++   EXPECT(!ctx->cs_fatal_error);
++
++   const int total = atomic_load(&evn);
++   EXPECT(total == 2 * (1 + n1 + 1) + 1 + 2 + 1 + n2 + 1);
++   const int r40 = find_ev(0, 40, EV_RESET), r41 = find_ev(0, 41, EV_RESET);
++   EXPECT(r40 >= 0 && r41 >= 0);
++   const thrd_t t0 = evlog[r40].thr, t1 = evlog[r41].thr;
++   EXPECT(!thrd_equal(t0, t1));
++   EXPECT(!thrd_equal(t0, thrd_current()) && !thrd_equal(t1, thrd_current()));
++   const int barrier = find_ev(0, 0, EV_BARRIER);
++   EXPECT(barrier > 0);
++   /* Each list's draws in order, on its allocator's worker. */
++   uint32_t next[2] = { 0, 0 };
++   for (int i = 0; i < total; i++) {
++      const struct ev *e = &evlog[i];
++      if (e->what != EV_DRAW)
++         continue;
++      const int l = e->who - 40;
++      EXPECT(l == 0 || l == 1);
++      EXPECT(e->arg == next[l]);
++      next[l]++;
++      if (e->arg < (uint32_t)n1) {
++         EXPECT(i < barrier);
++         EXPECT(thrd_equal(e->thr, l ? t1 : t0));
++      } else {
++         EXPECT(i > barrier);
++         EXPECT(thrd_equal(e->thr, t1));
++      }
++   }
++   EXPECT(next[0] == (uint32_t)(n1 + n2) && next[1] == (uint32_t)n1);
++   EXPECT(atomic_load(&max_in_flight) >= 2);
++   /* The allocator Resets after the barrier, each on its worker. */
++   const int a11 = find_ev(barrier, 11, EV_ALLOC_RESET);
++   const int a12 = find_ev(barrier, 12, EV_ALLOC_RESET);
++   EXPECT(a11 > barrier && a12 > barrier);
++   EXPECT(thrd_equal(evlog[a11].thr, t0) && thrd_equal(evlog[a12].thr, t1));
++   /* The second Reset of list 40 names allocator 12, on its worker, after
++    * that allocator's Reset. */
++   const int r40b = find_ev(r40 + 1, 40, EV_RESET);
++   EXPECT(r40b > a12 && evlog[r40b].arg == 12 && thrd_equal(evlog[r40b].thr, t1));
++   /* The releases ran on the workers, after everything else. */
++   EXPECT(atomic_load(&rlists[0].refs) == 0 && atomic_load(&rlists[1].refs) == 0);
++   EXPECT(!npt_context_has_object(ctx, 40) && !npt_context_has_object(ctx, 41));
++
++   npt_context_release_object(ctx, 11);
++   npt_context_release_object(ctx, 12);
++   npt_context_release_object(ctx, 42);
++   npt_context_release_object(ctx, 43);
++   teardown();
++   return 1;
++}
++
++/* The done position stays behind a command a worker is still running; a
++ * command for a list no Reset bound waits for the workers. */
++static int
++test_done_waits_for_workers(void)
++{
++   EXPECT(setup());
++   recorders_init();
++   exec_pos = 1000;
++   EXPECT(push_list_reset(40, 11));
++   npt_ring_exec_drain(the_ring->exec);
++   const uint32_t before = exec_pos;
++   EXPECT(npt_ring_load_done(the_ring) == before);
++
++   atomic_store(&draw_hold, true);
++   EXPECT(push_draw(40, 0));
++   exec_pos += 40;
++   EXPECT(npt_ring_exec_push(the_ring->exec, NULL, 0, exec_pos)); /* marker */
++   EXPECT(push_draw(41, 0)); /* list 41: never Reset here */
++   while (!atomic_load(&in_flight))
++      thrd_yield();
++   for (int i = 0; i < 2000; i++)
++      thrd_yield();
++   EXPECT(npt_ring_load_done(the_ring) == before);
++   EXPECT(!npt_ring_exec_idle(the_ring->exec));
++   EXPECT(find_ev(0, 41, EV_DRAW) < 0);
++   atomic_store(&draw_hold, false);
++   npt_ring_exec_drain(the_ring->exec);
++   EXPECT(npt_ring_load_done(the_ring) == exec_pos);
++   const int d40 = find_ev(0, 40, EV_DRAW), d41 = find_ev(0, 41, EV_DRAW);
++   EXPECT(d40 >= 0 && d41 > d40);
++   EXPECT(!thrd_equal(evlog[d41].thr, evlog[d40].thr));
++
++   for (int i = 0; i < 4; i++)
++      npt_context_release_object(ctx, 40 + i);
++   npt_context_release_object(ctx, 11);
++   npt_context_release_object(ctx, 12);
++   npt_context_release_object(ctx, 100);
++   teardown();
++   return 1;
++}
++
++/* A release need not end a list (an id can hold several references):
++ * its binding stays.  A new list created open at the address of a freed
++ * one records on its own allocator's worker, not the old binding's. */
++static int
++test_release_keeps_binding_new_list_rebinds(void)
++{
++   EXPECT(setup());
++   recorders_init();
++   created_vtbl = rlist_vtbl;
++   npt_context_register_object(ctx, 13, &allocator, NPT_OBJECT_TYPE_ID3D12COMMANDALLOCATOR);
++   npt_context_register_object(ctx, 50, &rlists[0],
++                               NPT_OBJECT_TYPE_ID3D12GRAPHICSCOMMANDLIST4);
++   exec_pos = 1000;
++   EXPECT(push_list_reset(41, 11)); /* allocator 11: the first worker */
++   EXPECT(push_list_reset(40, 13)); /* allocator 13: the second */
++   EXPECT(push_close(40));
++   EXPECT(push_list_reset(40, 11)); /* list 40 moves to the first */
++   EXPECT(push_draw(40, 0));
++   EXPECT(push_draw(50, 1));
++   EXPECT(push_release(50));
++   EXPECT(push_draw(40, 2));
++   npt_ring_exec_drain(the_ring->exec);
++   EXPECT(!ctx->cs_fatal_error);
++   const int r41 = find_ev(0, 41, EV_RESET), r40 = find_ev(0, 40, EV_RESET);
++   EXPECT(r41 >= 0 && r40 >= 0 && !thrd_equal(evlog[r41].thr, evlog[r40].thr));
++   int draws = 0;
++   for (int i = 0; i < atomic_load(&evn); i++) {
++      if (evlog[i].what != EV_DRAW)
++         continue;
++      EXPECT(evlog[i].arg == (uint32_t)draws);
++      EXPECT(thrd_equal(evlog[i].thr, evlog[r41].thr));
++      draws++;
++   }
++   EXPECT(draws == 3);
++   EXPECT(npt_context_has_object(ctx, 40) && !npt_context_has_object(ctx, 50));
++
++   /* List 40 goes; a bundle (never parked: created open) comes at its
++    * address, on allocator 13. */
++   EXPECT(push_release(40));
++   npt_ring_exec_drain(the_ring->exec);
++   next_created = &rlists[0];
++   EXPECT(create_list_type(62, D3D12_COMMAND_LIST_TYPE_BUNDLE) == &rlists[0]);
++   EXPECT(push_draw(62, 3));
++   npt_ring_exec_drain(the_ring->exec);
++   created_vtbl = list_vtbl;
++   int last = -1;
++   for (int i = 0; i < atomic_load(&evn); i++)
++      if (evlog[i].what == EV_DRAW)
++         last = i;
++   EXPECT(last >= 0 && evlog[last].arg == 3);
++   EXPECT(thrd_equal(evlog[last].thr, evlog[r40].thr));
++   EXPECT(atomic_load(&ctx->open_list_count) == 0);
++
++   npt_context_release_object(ctx, 62);
++   npt_context_release_object(ctx, 13);
++   for (int i = 1; i < 4; i++)
++      npt_context_release_object(ctx, 40 + i);
++   npt_context_release_object(ctx, 11);
++   npt_context_release_object(ctx, 12);
++   npt_context_release_object(ctx, 100);
++   teardown();
++   return 1;
++}
++
++/* A list parked closed whose first command is not a list command
++ * (SetName through ID3D12Object) still records on its allocator's
++ * worker. */
++static int
++test_parked_list_named_first(void)
++{
++   EXPECT(setup());
++   recorders_init();
++   created_vtbl = rlist_vtbl;
++   npt_context_register_object(ctx, 13, &allocator, NPT_OBJECT_TYPE_ID3D12COMMANDALLOCATOR);
++   exec_pos = 1000;
++   EXPECT(push_list_reset(41, 11)); /* allocator 11: the first worker */
++   EXPECT(push_list_reset(40, 13)); /* allocator 13 (the parked list's): the next */
++   npt_ring_exec_drain(the_ring->exec);
++   struct fake *l = create_list(60);
++   EXPECT(l && atomic_load(&ctx->lazy_list_count) == 1);
++   const uint64_t no_name = 0;
++   EXPECT(push_cmd(CMD(NPT_IFACE_ID_ID3D12Object, NPT_METHOD_ID3D12Object_SetName), 60,
++                   &no_name, sizeof(no_name)));
++   for (int i = 0; i < 100; i++)
++      EXPECT(push_draw(60, (uint32_t)i));
++   npt_ring_exec_drain(the_ring->exec);
++   created_vtbl = list_vtbl;
++   EXPECT(!ctx->cs_fatal_error);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 0);
++   const int r40 = find_ev(0, 40, EV_RESET), r41 = find_ev(0, 41, EV_RESET);
++   const int named = find_ev(0, 0, EV_NAME);
++   const int reset60 = find_ev(r40 + 1, 0, EV_RESET);
++   EXPECT(r40 >= 0 && r41 >= 0 && named >= 0 && reset60 >= 0);
++   EXPECT(reset60 < named); /* the pending Reset ran first */
++   EXPECT(evlog[reset60].arg == 0); /* onto the fake allocator */
++   int draws = 0;
++   for (int i = 0; i < atomic_load(&evn); i++) {
++      if (evlog[i].what != EV_DRAW)
++         continue;
++      EXPECT(evlog[i].arg == (uint32_t)draws++);
++      EXPECT(thrd_equal(evlog[i].thr, evlog[r40].thr));
++   }
++   EXPECT(draws == 100);
++
++   npt_context_release_object(ctx, 60);
++   npt_context_release_object(ctx, 13);
++   for (int i = 0; i < 4; i++)
++      npt_context_release_object(ctx, 40 + i);
++   npt_context_release_object(ctx, 11);
++   npt_context_release_object(ctx, 12);
++   npt_context_release_object(ctx, 100);
++   teardown();
++   return 1;
++}
++
++/* A list parked closed, then an ExecuteCommandLists (which Resets every
++ * parked list) before its first command: it still records on its
++ * allocator's worker. */
++static int
++test_parked_list_opened_by_execute(void)
++{
++   static void *queue_vtbl[NPT_VTBL_ID3D12CommandQueue_ExecuteCommandLists + 1];
++   static struct fake queue;
++   EXPECT(setup());
++   recorders_init();
++   memcpy(queue_vtbl, plain_vtbl, sizeof(plain_vtbl));
++   queue_vtbl[NPT_VTBL_ID3D12CommandQueue_ExecuteCommandLists] = (void *)rqueue_execute;
++   fake_init(&queue, queue_vtbl);
++   npt_context_register_object(ctx, 14, &queue, NPT_OBJECT_TYPE_ID3D12COMMANDQUEUE);
++   created_vtbl = rlist_vtbl;
++   npt_context_register_object(ctx, 13, &allocator, NPT_OBJECT_TYPE_ID3D12COMMANDALLOCATOR);
++   exec_pos = 1000;
++   EXPECT(push_list_reset(41, 11));
++   EXPECT(push_list_reset(40, 13));
++   npt_ring_exec_drain(the_ring->exec);
++   struct fake *l = create_list(61);
++   EXPECT(l && atomic_load(&ctx->lazy_list_count) == 1);
++   uint8_t ecl[12];
++   memset(ecl, 0, sizeof(ecl)); /* no lists */
++   EXPECT(push_cmd(CMD(NPT_IFACE_ID_ID3D12CommandQueue,
++                       NPT_METHOD_ID3D12CommandQueue_ExecuteCommandLists), 14, ecl, sizeof(ecl)));
++   for (int i = 0; i < 100; i++)
++      EXPECT(push_draw(61, (uint32_t)i));
++   npt_ring_exec_drain(the_ring->exec);
++   created_vtbl = list_vtbl;
++   EXPECT(!ctx->cs_fatal_error);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 0);
++   const int r40 = find_ev(0, 40, EV_RESET);
++   const int executed = find_ev(0, 0, EV_EXECUTE);
++   const int reset61 = find_ev(r40 + 1, 0, EV_RESET);
++   EXPECT(r40 >= 0 && executed >= 0 && reset61 >= 0 && reset61 < executed);
++   int draws = 0;
++   for (int i = 0; i < atomic_load(&evn); i++) {
++      if (evlog[i].what != EV_DRAW)
++         continue;
++      EXPECT(i > executed);
++      EXPECT(evlog[i].arg == (uint32_t)draws++);
++      EXPECT(thrd_equal(evlog[i].thr, evlog[r40].thr));
++   }
++   EXPECT(draws == 100);
++
++   npt_context_release_object(ctx, 61);
++   npt_context_release_object(ctx, 13);
++   npt_context_release_object(ctx, 14);
++   for (int i = 0; i < 4; i++)
++      npt_context_release_object(ctx, 40 + i);
++   npt_context_release_object(ctx, 11);
++   npt_context_release_object(ctx, 12);
++   npt_context_release_object(ctx, 100);
++   teardown();
++   return 1;
++}
++
+ int
+ main(void)
+ {
++   /* Lists created open are recorded for routing only with executors. */
++   setenv("NPT_RING_EXECUTOR", "1", 1);
++   /* Workers are off by default; these tests run with two. */
++   setenv("NPT_RING_EXEC_WORKERS", "2", 0);
+    printf("Neptune ring executor tests:\n");
+    RUN_TEST(test_classify);
+    RUN_TEST(test_runs_in_order_and_moves_done);
+@@ -558,6 +1073,11 @@ main(void)
+    RUN_TEST(test_query_interface_ahead);
+    RUN_TEST(test_create_command_list_ahead);
+    RUN_TEST(test_list_created_ahead_waits_for_its_ring);
++   RUN_TEST(test_lists_replay_in_parallel);
++   RUN_TEST(test_done_waits_for_workers);
++   RUN_TEST(test_release_keeps_binding_new_list_rebinds);
++   RUN_TEST(test_parked_list_named_first);
++   RUN_TEST(test_parked_list_opened_by_execute);
+    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
+    return tests_failed ? 1 : 0;
+ }
+-- 
+2.56.1
+

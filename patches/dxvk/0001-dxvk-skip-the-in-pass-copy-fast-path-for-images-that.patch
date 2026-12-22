@@ -1,0 +1,38 @@
+From 5ab773a7c76d84db69f4eb09413597f1d202b237 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Mon, 21 Dec 2026 01:25:16 +0100
+Subject: [PATCH] dxvk: skip the in-pass copy fast path for images that cannot
+ move
+
+copyImageInRenderPass asks for INPUT_ATTACHMENT usage on the source and
+STORAGE on the destination. An image that cannot be relocated (one shared
+with another device, as every guest surface of a virtualised GPU is)
+cannot gain usage, so ensureImageCompatibility refuses and logs three
+error lines, at every copy, before the normal copy path runs anyway.
+Check first and take the normal path quietly.
+---
+ src/dxvk/dxvk_context.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index fc96c38f..bdd7160a 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -4736,6 +4736,14 @@ namespace dxvk {
+         return false;
+     }
+ 
++    // Images that cannot move (shared with another device or process) keep
++    // the usage they were created with. Without it the fast path is out of
++    // reach: skip it here, quietly, instead of asking for the usage and
++    // logging the refusal at every copy.
++    if ((!srcImage.canRelocate() && !(srcImage.info().usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
++     || (!dstImage.canRelocate() && !(dstImage.info().usage & VK_IMAGE_USAGE_STORAGE_BIT)))
++      return false;
++
+     if (!ensureImageCompatibility(&dstImage, dstUsage)
+      || !ensureImageCompatibility(&srcImage, srcUsage))
+       return false;
+-- 
+2.56.1
+

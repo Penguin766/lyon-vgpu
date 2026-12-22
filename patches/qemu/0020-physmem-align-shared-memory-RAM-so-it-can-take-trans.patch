@@ -1,0 +1,47 @@
+From 0ce3209cbfe0bf8a782f4e1a3b60163f1afa5322 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 22:25:07 +0100
+Subject: [PATCH] physmem: align shared-memory RAM so it can take transparent
+ huge pages
+
+ram_block_add() asks for transparent huge pages on guest RAM, and the
+kernel gives them to shared memory (memfd, tmpfs) only where the
+mapping's address is aligned to their size. file_ram_alloc() aligned
+fd-backed RAM to the fd's page size, 4 KiB for a memfd, so a
+memory-backend-memfd took not one: a 16 GiB guest's RAM was mapped
+with 4 KiB pages, every guest TLB miss walking the host's tables to
+the bottom. Align RAM on an fd with the normal page size to
+QEMU_VMALLOC_ALIGN (2 MiB on x86-64), as anonymous RAM already is.
+
+Windows 11 guest, 16 GiB memfd backend, shmem_enabled=advise: the
+whole RAM PMD-mapped (16.7 GB ShmemPmdMapped, none before). A Godot
+4.8 D3D12 scene bound by its main thread (8,000 separately drawn
+meshes): 68.1-69.6 -> 71.3-71.8 frames/s, frame time p99 18.2-19.6 ->
+16.7-17.8 ms; blob scanouts and Neptune's shared buffers unaffected.
+---
+ system/physmem.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/system/physmem.c b/system/physmem.c
+index a7300bb9d..7b098cedd 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -1730,6 +1730,15 @@ static void *file_ram_alloc(RAMBlock *block,
+         return NULL;
+     }
+     block->mr->align = MAX(block->page_size, block->mr->align);
++    /*
++     * RAM in shared memory (memfd, tmpfs) can be backed by transparent huge
++     * pages, which ram_block_add() asks for, but only where the mapping's
++     * address is aligned to their size: placed at the fd's page size, a
++     * memfd backend took not one of them.
++     */
++    if (block->page_size == qemu_real_host_page_size()) {
++        block->mr->align = MAX(block->mr->align, QEMU_VMALLOC_ALIGN);
++    }
+ #if defined(__s390x__)
+     if (kvm_enabled()) {
+         block->mr->align = MAX(block->mr->align, QEMU_VMALLOC_ALIGN);
+-- 
+2.56.1
+

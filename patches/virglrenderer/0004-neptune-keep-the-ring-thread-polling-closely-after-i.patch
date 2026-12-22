@@ -1,0 +1,188 @@
+From feaf4197b4946d1823202305e03578ffeaf0a1dc Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 02:10:17 +0100
+Subject: [PATCH] neptune: keep the ring thread polling closely after its last
+ command
+
+A guest call that needs a reply waits in the UMD: 256 SwitchToThread
+calls (about 45 us in a Windows guest), then sleeps 1 ms at a time on a
+high-resolution timer. A reply that misses the spin costs the caller a
+whole millisecond. A D3D12 CreateCommandList of a direct list took 1.5 ms
+in the guest for 34 us of host work: after each reply the ring thread
+slid into its relax sleeps (10, 20, 40 us..., each stretched by the
+default 50 us timer slack) and noticed the next call too late, and the
+guest, having overslept, rang a doorbell for it as well. FidelityFX's FSR
+sample, which creates its command lists every frame, spent 87% of its
+render thread there.
+
+For NPT_RING_HOT_US after its last command (default 2000, past the
+guest's 1 ms sleep) the thread now yields for 200 us, then sleeps 5 us at
+a time with 1 us of timer slack, before the plain relax and park take
+over. Parking only gets later, which the doorbell protocol allows.
+NPT_RING_HOT_US=0 restores the previous behaviour. The ring creation log
+line gives the guest's idle timeout and the hot window.
+---
+ src/neptune/npt_ring.c | 69 ++++++++++++++++++++++++++++++++++++++++--
+ src/neptune/npt_ring.h |  3 ++
+ 2 files changed, 69 insertions(+), 3 deletions(-)
+
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index 0f56d736..fa48fa6f 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -14,6 +14,9 @@
+ #include <time.h>
+ #ifndef _WIN32
+ #include <sys/resource.h>
++#if defined(__linux__)
++#include <sys/prctl.h>
++#endif
+ 
+ #if defined(__APPLE__)
+ #include <pthread.h>
+@@ -33,6 +36,21 @@
+  * every submit that follows the ring's previous one by at least the idle
+  * timeout, so a parked ring is always woken for new work; the bound is a
+  * safety net, not the wake-up path, and backs off while the ring is idle. */
++/* A guest call that needs a reply waits in the UMD: 256 SwitchToThread
++ * calls (about 45 us in a Windows guest), then sleeps 1 ms at a time on a
++ * high-resolution timer.  A reply that misses the spin costs the caller a
++ * whole millisecond, which is what a D3D12 CreateCommandList took (1.5 ms
++ * for 34 us of host work): after a reply the thread here slid into the
++ * relax sleeps (10, 20, 40 us... each stretched by the default 50 us
++ * timer slack) and noticed the next call too late, and the guest, having
++ * overslept, rang a doorbell for it as well.  For NPT_RING_HOT_US after
++ * its last command (default 2000, past the guest's 1 ms sleep) the thread
++ * polls closely instead: it yields for the first NPT_RING_SPIN_NS, then
++ * sleeps NPT_RING_HOT_SLEEP_NS at a time with 1 us of slack. */
++#define NPT_RING_HOT_DEFAULT_US 2000u
++#define NPT_RING_SPIN_NS (200ull * 1000)
++#define NPT_RING_HOT_SLEEP_NS (5ull * 1000)
++
+ #define NPT_RING_PARK_MIN_NS (1000ull * 1000)
+ #define NPT_RING_PARK_MAX_NS (100ull * 1000 * 1000)
+ 
+@@ -166,6 +184,10 @@ npt_ring_create(const struct npt_ring_layout *layout,
+ 
+    ring->idle_timeout = idle_timeout;
+    ring->park_ns = NPT_RING_PARK_MIN_NS;
++   {
++      const char *hot = getenv("NPT_RING_HOT_US");
++      ring->hot_ns = 1000ull * (hot && *hot ? strtoull(hot, NULL, 10) : NPT_RING_HOT_DEFAULT_US);
++   }
+ 
+    if (mtx_init(&ring->mutex, mtx_plain) != thrd_success)
+       goto err_mtx_init;
+@@ -304,6 +326,30 @@ npt_ring_relax(uint32_t *iter)
+ #endif
+ }
+ 
++/* The close polling of the hot window, NPT_RING_HOT_US after the last
++ * command (work_end, npt_ring_now() time): false once the window is over,
++ * and the plain relax takes over. */
++static bool
++npt_ring_relax_hot(const struct npt_ring *ring, uint64_t work_end)
++{
++   if (!ring->hot_ns)
++      return false;
++   const uint64_t idle = npt_ring_now() - work_end;
++   if (idle >= ring->hot_ns)
++      return false;
++   if (idle < NPT_RING_SPIN_NS) {
++      thrd_yield();
++      return true;
++   }
++   const struct timespec ts = { 0, NPT_RING_HOT_SLEEP_NS };
++#ifdef __APPLE__
++   nanosleep(&ts, NULL);
++#else
++   clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
++#endif
++   return true;
++}
++
+ static bool
+ npt_ring_submit_cmd(struct npt_ring *ring,
+                     const uint8_t *buffer,
+@@ -436,6 +482,13 @@ npt_ring_thread(void *arg)
+    }
+ #endif
+ 
++#if defined(__linux__)
++   /* The default 50 us slack would turn the hot window's 5 us sleeps into
++    * 55 us ones, longer than the guest's spin (npt_ring_relax_hot). */
++   if (ring->hot_ns)
++      prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
++#endif
++
+    /* The idle timeout is measured from the first sleeping relax pass
+     * after the last submit, not from the submit itself, so the clock is
+     * read only on passes that sleep anyway.  The yield passes before the
+@@ -443,6 +496,8 @@ npt_ring_thread(void *arg)
+    uint64_t idle_since = 0;
+    bool idle_timed = false;
+    uint32_t relax_iter = 0;
++   /* when the last command was decoded (npt_ring_now), for the hot window */
++   uint64_t work_end = 0;
+    int ret = 0;
+    while (ring->started) {
+ #if defined(__APPLE__)
+@@ -456,6 +511,10 @@ npt_ring_thread(void *arg)
+        * whether the wait is bounded by the poll cadence. */
+       bool notified = false;
+       bool parked_empty = false;
++      /* idle_since starts after the hot window (npt_ring_relax_hot), so
++       * the thread parks later than idle_timeout after its last command.
++       * That is safe: the guest rings a doorbell for whatever it publishes
++       * idle_timeout after its last submit, parked or not. */
+       if (idle_timed && npt_ring_now() >= idle_since + ring->idle_timeout) {
+          const uint64_t idle_t0 =
+             npt_profile_enabled() ? npt_profile_now_ns() : 0;
+@@ -543,6 +602,8 @@ npt_ring_thread(void *arg)
+ 
+          relax_iter = 0;
+          idle_timed = false;
++         if (ring->hot_ns)
++            work_end = npt_ring_now();
+       } else {
+          if (!idle_timed && relax_iter + 1 >= NPT_RING_RELAX_SLEEP_ITER) {
+             idle_since = npt_ring_now();
+@@ -587,7 +648,8 @@ npt_ring_thread(void *arg)
+ 
+          const uint64_t relax_t0 =
+             npt_profile_enabled() ? npt_profile_now_ns() : 0;
+-         npt_ring_relax(&relax_iter);
++         if (!npt_ring_relax_hot(ring, work_end))
++            npt_ring_relax(&relax_iter);
+          if (npt_profile_enabled())
+             npt_profile_record_relax(&ring->profile,
+                                      npt_profile_now_ns() - relax_t0);
+@@ -993,8 +1055,9 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
+ 
+    npt_ring_start(ring);
+ 
+-   npt_log("created ring %" PRIu64 " for context %u (blob res_id=%u)",
+-           cmd->ring_id, ctx->ctx_id, cmd->res_id);
++   npt_log("created ring %" PRIu64 " for context %u (blob res_id=%u, idle timeout %" PRIu64
++           " us, hot %" PRIu64 " us)", cmd->ring_id, ctx->ctx_id, cmd->res_id,
++           ring->idle_timeout / 1000, ring->hot_ns / 1000);
+    return true;
+ }
+ 
+diff --git a/src/neptune/npt_ring.h b/src/neptune/npt_ring.h
+index 24611b2e..5ae09749 100644
+--- a/src/neptune/npt_ring.h
++++ b/src/neptune/npt_ring.h
+@@ -70,6 +70,9 @@ struct npt_ring {
+    struct npt_context *context;
+ 
+    uint64_t idle_timeout;
++   /* How long after its last command the thread keeps polling closely
++    * (NPT_RING_HOT_US): see npt_ring_relax_hot.  0: the plain relax. */
++   uint64_t hot_ns;
+    /* Bound of the next idle park: doubles from NPT_RING_PARK_MIN_NS to
+     * NPT_RING_PARK_MAX_NS while the ring stays empty, back to the minimum
+     * on work or a doorbell.  Ring-thread private. */
+-- 
+2.56.1
+

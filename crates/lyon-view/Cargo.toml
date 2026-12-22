@@ -1,0 +1,16 @@
+[package]
+name = "lyon-view"
+description = "The window of a lyon-vgpu VM: QEMU's D-Bus display, drawn with Vulkan in an SDL3 window"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+ash = { version = "0.38", default-features = false, features = ["std", "loaded", "debug"] }
+sdl3-sys = { version = "=0.7.2", features = ["use-ash-v0-38"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api", "p2p"] }
+futures-channel = "0.3"
+libc = "0.2"
+serde = "1"
+base64 = "0.23"

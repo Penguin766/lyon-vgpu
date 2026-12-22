@@ -1,0 +1,82 @@
+From a2babb11edfea94fb62a7364be2b3dec67af1448 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Tue, 10 Nov 2026 22:03:44 -0800
+Subject: [PATCH 10/18] usb-redir: attach a device of unknown speed at
+ superspeed if it has superspeed endpoints
+
+The usb-redir protocol has no speed above SuperSpeed. usbredirhost
+announces a SuperSpeedPlus (10 Gbit/s) device with an unknown speed, and
+an unknown speed is attached as full speed. The device itself still runs
+at its own speed on the host, so the guest drives a SuperSpeed device
+over a full or high speed link. Enumeration can be made to work, but a
+USB Attached SCSI drive, which is what most of these devices are, uses
+streams on a SuperSpeed link and none below it, and its first command
+times out:
+
+  usb 2-3: new high-speed USB device number 3 using ehci-pci
+  scsi host0: uas
+  scsi 0:0:0:0: tag#16 uas_eh_abort_handler 0 uas-tag 1 inflight: CMD
+  scsi 0:0:0:0: Device offlined - not ready after error recovery
+
+Only a SuperSpeed link has bulk endpoints with 1024 byte packets, and
+the endpoint info arrives before the connect. Attach a device of unknown
+speed that has such an endpoint at SuperSpeed.
+
+Assisted-by: Claude:claude-fable-5-2
+(cherry picked from commit c87acfd35115579e41852deb9c5922f5fc5dc36e)
+---
+ hw/usb/redirect.c | 31 +++++++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/hw/usb/redirect.c b/hw/usb/redirect.c
+index becf7cbc4e1..61d7c7e9732 100644
+--- a/hw/usb/redirect.c
++++ b/hw/usb/redirect.c
+@@ -1640,6 +1640,23 @@ static void usbredir_hello(void *priv, struct usb_redir_hello_header *h)
+     }
+ }
+ 
++static bool usbredir_has_superspeed_endpoints(USBRedirDevice *dev)
++{
++    int i;
++
++    if (!usbredirparser_peer_has_cap(dev->parser,
++                                     usb_redir_cap_ep_info_max_packet_size)) {
++        return false;
++    }
++    for (i = 0; i < MAX_ENDPOINTS; i++) {
++        if (dev->endpoint[i].type == usb_redir_type_bulk &&
++            dev->endpoint[i].max_packet_size == 1024) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void usbredir_device_connect(void *priv,
+     struct usb_redir_device_connect_header *device_connect)
+ {
+@@ -1672,8 +1689,18 @@ static void usbredir_device_connect(void *priv,
+         dev->dev.speed = USB_SPEED_SUPER;
+         break;
+     default:
+-        speed = "unknown speed";
+-        dev->dev.speed = USB_SPEED_FULL;
++        /*
++         * The protocol has no speed above super, and usbredirhost sends
++         * unknown for one (SuperSpeedPlus). Only a SuperSpeed link has
++         * bulk endpoints of 1024 bytes.
++         */
++        if (usbredir_has_superspeed_endpoints(dev)) {
++            speed = "unknown speed, taken for super speed";
++            dev->dev.speed = USB_SPEED_SUPER;
++        } else {
++            speed = "unknown speed";
++            dev->dev.speed = USB_SPEED_FULL;
++        }
+     }
+ 
+     if (usbredirparser_peer_has_cap(dev->parser,
+-- 
+2.56.1
+

@@ -1,0 +1,159 @@
+From 7c5c8f468dded873bd754fee9423eac28be38aae Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 19:10:08 +0100
+Subject: [PATCH] neptune: publish the ring head only when something waits on
+ it
+
+The ring thread stored the head after every command and then ran a
+full fence for the peer-wait pairing. Under a D3D12 game (the FidelityFX
+FSR sample, ~30k commands a frame) that fence and the first load of the
+next command were over a third of the thread's user cycles, sampled on
+CPU cycles, and the thread dispatched a frame slower than the guest
+recorded it. The guest's UMD makes every command-list Reset a round
+trip that waits for the head to pass it, sleeping at least 1 ms once a
+45 us spin runs out, so the guest paid for the backlog a millisecond at
+a time.
+
+Publish the head after a command that wants a reply, at the end of
+what the thread read, at least every NPT_RING_PUBLISH_BYTES (default
+16 KiB, at most a quarter of the ring), and after every command while
+a peer-ring wait, a watch or a wait_ring waiter is registered: those
+announce themselves before they read the head, so a waiter that comes
+in after the check is answered by the next command's publish or by the
+one at the end of the read. NPT_RING_PUBLISH_BYTES=0 publishes after
+every command as before.
+
+FSR at 1920x1000: RM Executes 5.5-6.1 -> 3.5-4.1 ms, 52.8-53.9 -> 58.1-
+59.2 frames/s as shipped (vsync, 60 fps limiter), 59-65 -> 69.6-69.8
+without vsync and limiter.
+---
+ src/neptune/npt_ring.c | 71 +++++++++++++++++++++++++++++-------------
+ src/neptune/npt_ring.h |  5 +++
+ 2 files changed, 54 insertions(+), 22 deletions(-)
+
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index fa48fa6f..6b776c22 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -51,6 +51,14 @@
+ #define NPT_RING_SPIN_NS (200ull * 1000)
+ #define NPT_RING_HOT_SLEEP_NS (5ull * 1000)
+ 
++/* The decode loop publishes the head after a command when something
++ * waits on it, after a command that wants a reply, at the end of what it
++ * read, and at least every NPT_RING_PUBLISH_DEFAULT_BYTES between.  Every
++ * publish is a store to memory the guest shares, and a full fence: done
++ * after each command, the fence and the next command's first load were
++ * over a third of the ring thread's cycles under a D3D12 game. */
++#define NPT_RING_PUBLISH_DEFAULT_BYTES (16u * 1024)
++
+ #define NPT_RING_PARK_MIN_NS (1000ull * 1000)
+ #define NPT_RING_PARK_MAX_NS (100ull * 1000 * 1000)
+ 
+@@ -187,6 +195,11 @@ npt_ring_create(const struct npt_ring_layout *layout,
+    {
+       const char *hot = getenv("NPT_RING_HOT_US");
+       ring->hot_ns = 1000ull * (hot && *hot ? strtoull(hot, NULL, 10) : NPT_RING_HOT_DEFAULT_US);
++      const char *pub = getenv("NPT_RING_PUBLISH_BYTES");
++      const uint64_t bytes = pub && *pub ? strtoull(pub, NULL, 10) : NPT_RING_PUBLISH_DEFAULT_BYTES;
++      /* A quarter of the ring at most, so the guest always has room
++       * coming back while a long batch runs. */
++      ring->publish_bytes = (uint32_t)MIN2(bytes, ring->buffer.size / 4);
+    }
+ 
+    if (mtx_init(&ring->mutex, mtx_plain) != thrd_success)
+@@ -366,16 +379,17 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+    const bool prof_enabled = npt_profile_enabled();
+    npt_profile_record_read(&ring->profile, (uint32_t)size);
+ 
++   uint32_t published = ring_head;
+    while (npt_cs_decoder_has_command(dec)) {
+-      /* Peek for per-method attribution; the dispatcher peeks again. */
+-      uint32_t cmd_type = 0;
++      /* Peek for the reply flag and per-method attribution; the
++       * dispatcher peeks again. */
++      struct npt_command_header peek;
++      npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
++      const uint32_t cmd_type = peek.cmd_type;
++      const bool wants_reply = peek.cmd_flags & NPT_CMD_FLAG_REPLY;
+       uint64_t t0 = 0;
+-      if (prof_enabled) {
+-         struct npt_command_header peek;
+-         npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
+-         cmd_type = peek.cmd_type;
++      if (prof_enabled)
+          t0 = npt_profile_now_ns();
+-      }
+ 
+       if (!npt_context_dispatch_one_command(ring->context, &ring->dispatch,
+                                             dec, &ring->encoder)) {
+@@ -390,22 +404,35 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+          npt_profile_maybe_dump(&ring->profile);
+       }
+ 
+-      /* Publish head mid-stream so the producer can refill space. */
+       const uint32_t cur_ring_head = ring_head + (dec->cur - buffer);
+-      npt_ring_store_head(ring, cur_ring_head);
+-
+-      /* Dekker pairing with npt_ring_wait_peer_seqno: it registers as
+-       * a waiter, fences, then reads the head; this side publishes the
+-       * head, fences, then reads the waiter count.  One of the two
+-       * always sees the other, so a waiter never sleeps on a head that
+-       * was published without a broadcast. */
+-      atomic_thread_fence(memory_order_seq_cst);
+-      if (unlikely(atomic_load_explicit(&ring->peer_waiters,
+-                                        memory_order_acquire)) &&
+-          npt_seqno_ge(cur_ring_head,
+-                       atomic_load_explicit(&ring->peer_wake_at,
+-                                            memory_order_relaxed)))
+-         npt_ring_wake(ring);
++
++      /* Publish the head when the guest or another thread may be
++       * waiting on it (see NPT_RING_PUBLISH_DEFAULT_BYTES).  Peer and
++       * wait_ring waiters announce themselves before they read the head,
++       * so one that registers after the check below is answered by the
++       * next command's publish, or by the one at the end of this read. */
++      if (wants_reply || !npt_cs_decoder_has_command(dec) ||
++          cur_ring_head - published >= ring->publish_bytes ||
++          atomic_load_explicit(&ring->peer_waiters, memory_order_relaxed) ||
++          atomic_load_explicit(&ring->watch_pending, memory_order_relaxed) ||
++          atomic_load_explicit(&ring->context->wait_ring.id,
++                               memory_order_relaxed) == ring->id) {
++         npt_ring_store_head(ring, cur_ring_head);
++         published = cur_ring_head;
++
++         /* Dekker pairing with npt_ring_wait_peer_seqno: it registers
++          * as a waiter, fences, then reads the head; this side publishes
++          * the head, fences, then reads the waiter count.  One of the two
++          * always sees the other, so a waiter never sleeps on a head
++          * that was published without a broadcast. */
++         atomic_thread_fence(memory_order_seq_cst);
++         if (unlikely(atomic_load_explicit(&ring->peer_waiters,
++                                           memory_order_acquire)) &&
++             npt_seqno_ge(cur_ring_head,
++                          atomic_load_explicit(&ring->peer_wake_at,
++                                               memory_order_relaxed)))
++            npt_ring_wake(ring);
++      }
+ 
+       if (unlikely(atomic_load_explicit(&ring->watch_pending,
+                                         memory_order_relaxed)))
+diff --git a/src/neptune/npt_ring.h b/src/neptune/npt_ring.h
+index 5ae09749..a570eb5b 100644
+--- a/src/neptune/npt_ring.h
++++ b/src/neptune/npt_ring.h
+@@ -73,6 +73,11 @@ struct npt_ring {
+    /* How long after its last command the thread keeps polling closely
+     * (NPT_RING_HOT_US): see npt_ring_relax_hot.  0: the plain relax. */
+    uint64_t hot_ns;
++   /* How many bytes of commands the decode loop may run before it
++    * publishes the head again when nothing waits on it
++    * (NPT_RING_PUBLISH_BYTES, see npt_ring_submit_cmd).  0: after every
++    * command. */
++   uint32_t publish_bytes;
+    /* Bound of the next idle park: doubles from NPT_RING_PARK_MIN_NS to
+     * NPT_RING_PARK_MAX_NS while the ring stays empty, back to the minimum
+     * on work or a doorbell.  Ring-thread private. */
+-- 
+2.56.1
+

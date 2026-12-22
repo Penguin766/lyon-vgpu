@@ -1,0 +1,333 @@
+From 046349208a2aa7ee5fcab789a743272da0afc698 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 21:04:58 +0100
+Subject: [PATCH] neptune: NPT_TRACE_DIR, a timeline of the commands that order
+ GPU work
+
+With NPT_TRACE_DIR set, each render server writes <dir>/<pid>-npt.log:
+every queue, fence and swapchain method and every ring, shared-texture,
+event and feedback transport command, once when the decode loop reads
+it and once when it has run (on the ring thread or its executor, with
+how long it took and its first two arguments: a Signal's fence and
+value, an ExecuteCommandLists' count), and every fence value the
+feedback poller publishes to the guest. The clock and line format are
+host/vk-priority's LYON_VK_TRACE_DIR trace's, so the two merge into one
+timeline from the guest's command to the GPU's completion and back.
+Off, it costs a predictable branch per command.
+---
+ src/meson.build            |   1 +
+ src/neptune/npt_context.c  |  17 +++++
+ src/neptune/npt_feedback.c |   5 ++
+ src/neptune/npt_ring.c     |   6 ++
+ src/neptune/npt_trace.c    | 133 +++++++++++++++++++++++++++++++++++++
+ src/neptune/npt_trace.h    |  43 ++++++++++++
+ 6 files changed, 205 insertions(+)
+ create mode 100644 src/neptune/npt_trace.c
+ create mode 100644 src/neptune/npt_trace.h
+
+diff --git a/src/meson.build b/src/meson.build
+index 64e36151..06cddb73 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -124,6 +124,7 @@ neptune_sources = [
+    'neptune/npt_shared.c',
+    'neptune/npt_ring.c',
+    'neptune/npt_ring_exec.c',
++   'neptune/npt_trace.c',
+    'neptune/npt_dispatch.c',
+    'neptune/npt_overrides_toplevel.c',
+    'neptune/npt_overrides_shared_handle.c',
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index a509e9ce..dfd36135 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -16,6 +16,7 @@
+ 
+ #include "npt_com.h"
+ #include "npt_dispatch.h"
++#include "npt_trace.h"
+ #include "npt_event.h"
+ #include "npt_feedback.h"
+ #include "npt_heap12.h"
+@@ -1170,6 +1171,7 @@ npt_context_create(uint32_t ctx_id,
+       return NULL;
+ 
+    ctx->ctx_id = ctx_id;
++   npt_trace_init();
+    ctx->retire_fence = retire_fence;
+ 
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+@@ -1628,6 +1630,16 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
+ 
+    const uint32_t group = (peek.cmd_type >> 24) & 0xFFu;
+ 
++   /* NPT_TRACE_DIR: the header and first words, kept before the call. */
++   uint8_t traced[sizeof(peek) + 16];
++   uint64_t trace_t0 = 0;
++   if (unlikely(npt_trace_enabled) && npt_trace_cmd_wanted(peek.cmd_type)) {
++      const size_t have = (size_t)(dec->end - dec->cur);
++      memset(traced, 0, sizeof(traced));
++      memcpy(traced, dec->cur, have < sizeof(traced) ? have : sizeof(traced));
++      trace_t0 = npt_trace_now_us();
++   }
++
+    if (group == 0) {
+       npt_cs_decoder_read(dec, sizeof(peek), &peek, sizeof(peek));
+       if (!npt_transport_dispatch(ctx, dispatch, dec, enc, &peek)) {
+@@ -1649,6 +1661,11 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
+       npt_event_unpin_dispatched(ctx);
+    }
+ 
++   if (unlikely(trace_t0)) {
++      const struct npt_ring *ring = npt_ring_current();
++      npt_trace_cmd("RUN", ring ? ring->id : 0, traced, trace_t0);
++   }
++
+    return !npt_cs_decoder_get_fatal(dec);
+ }
+ 
+diff --git a/src/neptune/npt_feedback.c b/src/neptune/npt_feedback.c
+index 1ff2e624..d90e537f 100644
+--- a/src/neptune/npt_feedback.c
++++ b/src/neptune/npt_feedback.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "npt_feedback.h"
++#include "npt_trace.h"
+ 
+ #include <inttypes.h>
+ #include <stdatomic.h>
+@@ -616,6 +617,10 @@ npt_feedback_fence_poll_one(struct npt_context *ctx,
+    }
+    atomic_store_explicit(&slot->completed_value, (uint64_t)val,
+                          memory_order_release);
++   if (unlikely(npt_trace_enabled) && (uint64_t)val != entry->published_high)
++      npt_trace("NPT-FB fence %llx %llu (target %llu)",
++                (unsigned long long)entry->obj_id, (unsigned long long)val,
++                (unsigned long long)entry->target_value);
+ 
+    /* D3D12 permits Signal to a lower value, and target_value only ever
+     * rises, so a rewound fence could never clear it again: latch the
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index d67218e4..7ef938ae 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -31,6 +31,7 @@
+ #include "npt_profile.h"
+ #include "npt_dispatch.h"
+ #include "npt_ring_exec.h"
++#include "npt_trace.h"
+ #include "neptune-protocol/npt_protocol_host_dispatch.h"
+ 
+ /* Idle park bounds (npt_ring.h park_ns).  The guest rings a doorbell for
+@@ -423,6 +424,8 @@ npt_ring_submit_cmd_exec(struct npt_ring *ring,
+          return false;
+       }
+       const bool wants_reply = peek.cmd_flags & NPT_CMD_FLAG_REPLY;
++      if (unlikely(npt_trace_enabled) && npt_trace_cmd_wanted(peek.cmd_type))
++         npt_trace_cmd("READ", ring->id, start, 0);
+ 
+       enum npt_ring_exec_class cls = npt_ring_exec_classify(&peek);
+       if (cls == NPT_RING_EXEC_AHEAD && !npt_ring_exec_ahead_ok(ring, start))
+@@ -507,6 +510,9 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+       npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
+       const uint32_t cmd_type = peek.cmd_type;
+       const bool wants_reply = peek.cmd_flags & NPT_CMD_FLAG_REPLY;
++      if (unlikely(npt_trace_enabled) && npt_trace_cmd_wanted(cmd_type) &&
++          peek.cmd_size >= sizeof(peek) && peek.cmd_size <= (size_t)(dec->end - dec->cur))
++         npt_trace_cmd("READ", ring->id, dec->cur, 0);
+       uint64_t t0 = 0;
+       if (prof_enabled)
+          t0 = npt_profile_now_ns();
+diff --git a/src/neptune/npt_trace.c b/src/neptune/npt_trace.c
+new file mode 100644
+index 00000000..092664b1
+--- /dev/null
++++ b/src/neptune/npt_trace.c
+@@ -0,0 +1,133 @@
++/*
++ * Copyright 2026 lyon-vgpu
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "npt_trace.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++#if defined(__linux__)
++#include <sys/prctl.h>
++#endif
++
++#include "c11/threads.h"
++
++#include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_transport.h"
++
++bool npt_trace_enabled;
++static FILE *npt_trace_file;
++static mtx_t npt_trace_mutex;
++static once_flag npt_trace_once = ONCE_FLAG_INIT;
++
++static void
++npt_trace_open(void)
++{
++   const char *dir = getenv("NPT_TRACE_DIR");
++   if (!dir || !dir[0])
++      return;
++   char path[4096];
++   snprintf(path, sizeof(path), "%s/%d-npt.log", dir, (int)getpid());
++   npt_trace_file = fopen(path, "w");
++   if (!npt_trace_file)
++      return;
++   setvbuf(npt_trace_file, NULL, _IOFBF, 1 << 16);
++   mtx_init(&npt_trace_mutex, mtx_plain);
++   npt_trace_enabled = true;
++}
++
++void
++npt_trace_init(void)
++{
++   call_once(&npt_trace_once, npt_trace_open);
++}
++
++uint64_t
++npt_trace_now_us(void)
++{
++   struct timespec t;
++   clock_gettime(CLOCK_MONOTONIC, &t);
++   return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
++}
++
++bool
++npt_trace_cmd_wanted(uint32_t cmd_type)
++{
++   const uint32_t group = cmd_type >> 24;
++   if (group == 0) {
++      const uint32_t sub = (cmd_type >> 16) & 0xFFu;
++      return sub == NPT_TRANSPORT_SUBGROUP_RING ||
++             sub == NPT_TRANSPORT_SUBGROUP_SHARED ||
++             sub == NPT_TRANSPORT_SUBGROUP_EVENT ||
++             sub == NPT_TRANSPORT_SUBGROUP_FEEDBACK;
++   }
++   if (group != 255)
++      return false;
++   switch ((cmd_type >> 8) & 0xFFFFu) {
++   case NPT_IFACE_ID_ID3D12CommandQueue:
++   case NPT_IFACE_ID_ID3D12Fence:
++   case NPT_IFACE_ID_ID3D12Fence1:
++   case NPT_IFACE_ID_IDXGISwapChain:
++   case NPT_IFACE_ID_IDXGISwapChain1:
++   case NPT_IFACE_ID_IDXGISwapChain2:
++   case NPT_IFACE_ID_IDXGISwapChain3:
++   case NPT_IFACE_ID_IDXGISwapChain4:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static _Thread_local char npt_trace_who[40];
++
++void
++npt_trace(const char *fmt, ...)
++{
++   if (!npt_trace_enabled)
++      return;
++   if (!npt_trace_who[0]) {
++      char name[17] = "?";
++#if defined(__linux__)
++      prctl(PR_GET_NAME, name, 0, 0, 0);
++#endif
++      snprintf(npt_trace_who, sizeof(npt_trace_who), "%ld/%s",
++               (long)syscall(SYS_gettid), name);
++   }
++   char msg[256];
++   va_list ap;
++   va_start(ap, fmt);
++   vsnprintf(msg, sizeof(msg), fmt, ap);
++   va_end(ap);
++   const uint64_t t = npt_trace_now_us();
++   mtx_lock(&npt_trace_mutex);
++   fprintf(npt_trace_file, "%llu %s %s\n", (unsigned long long)t, npt_trace_who, msg);
++   mtx_unlock(&npt_trace_mutex);
++}
++
++void
++npt_trace_cmd(const char *what, uint64_t ring_id, const uint8_t *cmd,
++              uint64_t start_us)
++{
++   struct npt_command_header hdr;
++   memcpy(&hdr, cmd, sizeof(hdr));
++   uint64_t a[2] = { 0, 0 };
++   const uint32_t body = hdr.cmd_size > sizeof(hdr) ? hdr.cmd_size - sizeof(hdr) : 0;
++   memcpy(a, cmd + sizeof(hdr), body < sizeof(a) ? body : sizeof(a));
++   if (start_us)
++      npt_trace("NPT-%s ring %llu %08x f%x obj %llx a %llx %llx took %lluus", what,
++                (unsigned long long)ring_id, hdr.cmd_type, hdr.cmd_flags,
++                (unsigned long long)hdr.object_id, (unsigned long long)a[0],
++                (unsigned long long)a[1],
++                (unsigned long long)(npt_trace_now_us() - start_us));
++   else
++      npt_trace("NPT-%s ring %llu %08x f%x obj %llx a %llx %llx", what,
++                (unsigned long long)ring_id, hdr.cmd_type, hdr.cmd_flags,
++                (unsigned long long)hdr.object_id, (unsigned long long)a[0],
++                (unsigned long long)a[1]);
++}
+diff --git a/src/neptune/npt_trace.h b/src/neptune/npt_trace.h
+new file mode 100644
+index 00000000..e2f08f65
+--- /dev/null
++++ b/src/neptune/npt_trace.h
+@@ -0,0 +1,43 @@
++/*
++ * Copyright 2026 lyon-vgpu
++ * SPDX-License-Identifier: MIT
++ *
++ * NPT_TRACE_DIR: a timeline of the commands that order work between
++ * threads and the GPU, for matching against the Vulkan submission trace
++ * (host/vk-priority's LYON_VK_TRACE_DIR, same clock and line format).
++ */
++
++#ifndef NPT_TRACE_H
++#define NPT_TRACE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++extern bool npt_trace_enabled;
++
++/* Read NPT_TRACE_DIR once. */
++void
++npt_trace_init(void);
++
++uint64_t
++npt_trace_now_us(void);
++
++/* Whether a command of this type goes in the timeline: queue, fence and
++ * swapchain methods, and the ring, shared-texture, event and feedback
++ * transport commands. */
++bool
++npt_trace_cmd_wanted(uint32_t cmd_type);
++
++/* One line: "<us> <tid>/<thread name> <message>". */
++void
++npt_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++
++/* A command of interest: `what` READ when the decode loop reaches it, RUN
++ * once it has run (with when it started).  Logs the first two 64-bit
++ * words after the header (a queue Signal's fence and value, a fence
++ * Signal's value, ExecuteCommandLists' count and first list). */
++void
++npt_trace_cmd(const char *what, uint64_t ring_id, const uint8_t *cmd,
++              uint64_t start_us);
++
++#endif /* NPT_TRACE_H */
+-- 
+2.56.1
+

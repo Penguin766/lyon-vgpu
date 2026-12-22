@@ -1,0 +1,15 @@
+; A Godot 4 scene that is bound by the CPU's draw submission: many separate
+; meshes, each with its own material so nothing is batched or instanced.
+config_version=5
+
+[application]
+config/name="lyon draws"
+run/main_scene="res://main.tscn"
+
+[display]
+window/size/viewport_width=1920
+window/size/viewport_height=1000
+window/vsync/vsync_mode=0
+
+[rendering]
+rendering_device/driver.windows="d3d12"

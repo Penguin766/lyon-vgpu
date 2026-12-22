@@ -1,0 +1,49 @@
+From 29377d4cb6ae31711241fc1d1bd7973f2d6f5217 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Wed, 22 Jul 2026 09:36:22 -0700
+Subject: [PATCH 04/18] virtio-gpu-virgl: bound render-server fence-notify
+ latency to 1ms
+
+On the render-server path virgl_renderer_poll() is the only place a
+retired renderer fence is discovered (get_poll_fd is vrend-only and
+ASYNC_FENCE_CB is off), so a finished fence sits unnoticed until the next
+tick of virtio_gpu_fence_poll.  At the old fixed 10ms that put a hard
+floor under every guest op blocking on a fence: a Present with no GPU
+work parked ~10-13ms, ~99% of a frame.  The timer only re-arms while
+cmdq/fenceq are non-empty, so a shorter period costs nothing at idle.
+
+1ms is the QEMU millisecond-timer granularity.  The proper fix is
+event-driven async-fence delivery bounced to the BQL via a BH.
+
+Assisted-by: Claude:claude-opus-4-8
+(cherry picked from commit 881e5ff38f2400d5ad471d165bca94b250cea2e0)
+---
+ hw/display/virtio-gpu-virgl.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 6a6727734cd..b81111b2098 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -1433,7 +1433,17 @@ static void virtio_gpu_fence_poll(void *opaque)
+     virgl_renderer_poll();
+     virtio_gpu_process_cmdq(g);
+     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
+-        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
++        /*
++         * On the render-server path virgl_renderer_poll() is the only place a
++         * retired renderer fence is discovered: virgl_renderer_get_poll_fd()
++         * is vrend-only and VIRGL_RENDERER_ASYNC_FENCE_CB is not enabled, so
++         * nothing wakes QEMU when a fence signals.  This period is therefore a
++         * hard floor under every guest operation that blocks on a fence, so
++         * keep it at the millisecond-timer granularity.  The timer only
++         * re-arms while cmdq/fenceq are non-empty, so it costs nothing at
++         * idle.
++         */
++        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+     }
+ }
+ 
+-- 
+2.56.1
+

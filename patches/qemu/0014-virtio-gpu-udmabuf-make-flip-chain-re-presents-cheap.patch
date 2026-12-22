@@ -1,0 +1,113 @@
+From d054089b98e9a175d8f9d382a3ae2384ad3ecabe Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Thu, 9 Jul 2026 16:07:39 -0700
+Subject: [PATCH 14/18] virtio-gpu/udmabuf: make flip-chain re-presents cheap
+
+virtio_gpu_update_dmabuf() runs at presentation rate: a flip-model guest
+re-presents either one primary buffer or alternates SET_SCANOUT_BLOB
+between a small set of buffers every frame.  Each call took the full
+create + console-resize + EGL/GL import + release path, which churns GL
+state on the display thread and hangs the UI ("Not Responding").
+
+Record the source identity of the request that created a VGPUDMABuf (fd,
+resource id, source rect, framebuffer geometry).  An identical re-present
+of the currently displayed buffer keeps the existing dmabuf and its
+import.  A different buffer (flip chain) or new geometry imports fresh --
+a long-lived cached import sampled while the guest GPU re-renders that
+buffer draws torn/stale content under present storms -- but the console
+is only resized when the dimensions actually change, which was the
+historically expensive part of the path.
+
+Assisted-by: Claude:claude-opus-4-8
+
+[lyon: re-done on QEMU 11, where the scanout holds its QemuDmaBuf and the
+identity is read back from it; only the source fd is kept beside it]
+(cherry picked from commit 410460413ddee873045f2356794b9debf616735d)
+---
+ hw/display/virtio-gpu-udmabuf.c | 42 ++++++++++++++++++++++++++++++++-
+ include/hw/virtio/virtio-gpu.h  |  2 ++
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/virtio-gpu-udmabuf.c b/hw/display/virtio-gpu-udmabuf.c
+index 6d2bc8d9771..1ddf1dd603b 100644
+--- a/hw/display/virtio-gpu-udmabuf.c
++++ b/hw/display/virtio-gpu-udmabuf.c
+@@ -185,6 +185,25 @@ virtio_gpu_create_dmabuf(struct virtio_gpu_simple_resource *res,
+                            1, true, false);
+ }
+ 
++static bool virtio_gpu_dmabuf_matches(struct virtio_gpu_scanout *scanout,
++                                      struct virtio_gpu_simple_resource *res,
++                                      struct virtio_gpu_framebuffer *fb,
++                                      struct virtio_gpu_rect *r)
++{
++    QemuDmaBuf *d = scanout->dmabuf;
++
++    return scanout->resource_id == res->resource_id &&
++           scanout->dmabuf_src_fd == res->dmabuf_fd &&
++           qemu_dmabuf_get_width(d) == r->width &&
++           qemu_dmabuf_get_height(d) == r->height &&
++           qemu_dmabuf_get_x(d) == r->x &&
++           qemu_dmabuf_get_y(d) == r->y &&
++           qemu_dmabuf_get_backing_width(d) == fb->width &&
++           qemu_dmabuf_get_backing_height(d) == fb->height &&
++           qemu_dmabuf_get_strides(d, NULL)[0] == fb->stride &&
++           qemu_dmabuf_get_fourcc(d) == qemu_pixman_to_drm_format(fb->format);
++}
++
+ int virtio_gpu_update_dmabuf(VirtIOGPU *g,
+                              uint32_t scanout_id,
+                              struct virtio_gpu_simple_resource *res,
+@@ -195,6 +214,22 @@ int virtio_gpu_update_dmabuf(VirtIOGPU *g,
+     QemuDmaBuf *new_primary, *old_primary;
+     uint32_t width, height;
+ 
++    /*
++     * Identical re-present of the displayed buffer: only refresh content.
++     * A flip-model guest re-presents every frame; re-importing each time
++     * churns GL state on the display thread and hangs the UI.
++     */
++    if (scanout->dmabuf && virtio_gpu_dmabuf_matches(scanout, res, fb, r)) {
++        return 0;
++    }
++
++    /*
++     * A different buffer (flip chain) or new geometry: import fresh.  A
++     * cached import sampled while the guest GPU re-renders that buffer
++     * draws torn or stale content, so the import stays per switch; what
++     * was expensive here is the console resize, done only when the
++     * dimensions change.
++     */
+     new_primary = virtio_gpu_create_dmabuf(res, fb, r);
+     if (!new_primary) {
+         return -EINVAL;
+@@ -205,7 +240,12 @@ int virtio_gpu_update_dmabuf(VirtIOGPU *g,
+     width = qemu_dmabuf_get_width(new_primary);
+     height = qemu_dmabuf_get_height(new_primary);
+     scanout->dmabuf = new_primary;
+-    qemu_console_resize(scanout->con, width, height);
++    scanout->dmabuf_src_fd = res->dmabuf_fd;
++    if (!old_primary ||
++        qemu_dmabuf_get_width(old_primary) != width ||
++        qemu_dmabuf_get_height(old_primary) != height) {
++        qemu_console_resize(scanout->con, width, height);
++    }
+     qemu_console_gl_scanout_dmabuf(scanout->con, new_primary);
+ 
+     if (old_primary) {
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 25784279564..99b4f55f68f 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -85,6 +85,8 @@ struct virtio_gpu_scanout {
+     QemuConsole *con;
+     DisplaySurface *ds;
+     QemuDmaBuf *dmabuf;
++    /* the resource fd dmabuf was made from, to spot an identical re-present */
++    int dmabuf_src_fd;
+     uint32_t width, height;
+     int x, y;
+     int invalidate;
+-- 
+2.56.1
+

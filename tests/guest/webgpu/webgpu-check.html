@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<!-- WebGPU checks for a browser in the guest (Edge and Chrome run WebGPU
+     through Dawn). Run it in a window with a profile of its own (headless
+     Edge doesn't wait for the GPU process):
+       msedge --user-data-dir=C:\games\edge-test --no-first-run --enable-logging --v=0
+              --disable-dawn-features=adapter_blocklist --use-webgpu-adapter=d3d11
+              file:///C:/games/webgpu/webgpu-check.html
+     --disable-dawn-features=adapter_blocklist: Chromium offers WebGPU on
+       Windows only for the vendor IDs of NVIDIA, AMD, Intel, Microsoft and
+       Qualcomm; the guest GPU is Red Hat's 0x1af4 ("No available adapters").
+     --use-webgpu-adapter=d3d11: Dawn's D3D12 backend computes and draws,
+       but a canvas loses the device: it opens the compositor's D3D11
+       textures in D3D12, and UTM's UMD doesn't implement
+       OpenHeapAndResource. Dawn's D3D11 backend shares within D3D11.
+     The results are PASS/FAIL/INFO lines, in the page and as "lyon: ..."
+     console lines in C:\games\edge-test\chrome_debug.log. -->
+<html><head><meta charset="utf-8"><title>lyon WebGPU check</title></head>
+<body><pre id="out"></pre>
+<script>
+const out = document.getElementById('out');
+// each line also to the console, which Edge started with --enable-logging
+// writes to chrome_debug.log in its profile folder
+const say = s => { out.textContent += s + '\n'; console.log('lyon: ' + s); };
+const check = (ok, what) => say((ok ? 'PASS ' : 'FAIL ') + what);
+
+async function run() {
+  // whether the browser draws with the GPU at all (WebGL through ANGLE on D3D11)
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+    say('INFO WebGL renderer: ' + (gl ? gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER) : 'none'));
+  } catch (e) { say('INFO WebGL: ' + e); }
+  if (!navigator.gpu) { check(false, 'navigator.gpu exists'); return; }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  check(!!adapter, 'WebGPU adapter');
+  if (!adapter) return;
+  const i = adapter.info || {};
+  // Chromium hides adapters it blocklists (gpu/config, "adapter_blocklist"):
+  // CPU (fallback) adapters, the D3D11 backend, some vendor/driver patterns
+  say(`INFO adapter: vendor "${i.vendor}", architecture "${i.architecture}", device "${i.device}", description "${i.description}", fallback (CPU) ${i.isFallbackAdapter ?? adapter.isFallbackAdapter}, subgroup sizes ${i.subgroupMinSize}-${i.subgroupMaxSize}`);
+  say(`INFO features: ${[...adapter.features].sort().join(' ')}`);
+  say(`INFO maxComputeInvocationsPerWorkgroup ${adapter.limits.maxComputeInvocationsPerWorkgroup}, maxBufferSize ${adapter.limits.maxBufferSize}, subgroups ${adapter.features.has('subgroups')}`);
+  const want = ['shader-f16', 'subgroups', 'timestamp-query'].filter(f => adapter.features.has(f));
+  const device = await adapter.requestDevice({ requiredFeatures: want });
+  check(!!device, 'WebGPU device (features: ' + want.join(' ') + ')');
+  let lost = false;
+  device.lost.then(l => { lost = true; say(`INFO device lost: ${l.reason} ${l.message}`); });
+  device.onuncapturederror = e => say('INFO uncaptured error: ' + e.error.message);
+
+  // compute: squares, with an f16 and a subgroup path when offered
+  {
+    const N = 4096;
+    const code = `
+      ${want.includes('shader-f16') ? 'enable f16;' : ''}
+      ${want.includes('subgroups') ? 'enable subgroups;' : ''}
+      @group(0) @binding(0) var<storage, read_write> d: array<u32>;
+      @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3u
+        ${want.includes('subgroups') ? ', @builtin(subgroup_size) sg: u32' : ''}) {
+        let v = d[g.x];
+        ${want.includes('shader-f16') ? 'let h = f16(2.0); let two = u32(h);' : 'let two = 2u;'}
+        ${want.includes('subgroups') ? 'let s = subgroupMax(sg); d[g.x] = v * v + (s - sg) + (two - 2u);' : 'd[g.x] = v * v + (two - 2u);'}
+      }`;
+    device.pushErrorScope('validation');
+    const mod = device.createShaderModule({ code });
+    const info = await mod.getCompilationInfo();
+    for (const m of info.messages) say(`INFO shader ${m.type}: ${m.message}`);
+    const pipe = await device.createComputePipelineAsync({ layout: 'auto', compute: { module: mod, entryPoint: 'main' } });
+    const buf = device.createBuffer({ size: N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    const rb = device.createBuffer({ size: N * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(buf, 0, new Uint32Array(N).map((_, k) => k));
+    const bg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: buf } }] });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(N / 64); pass.end();
+    enc.copyBufferToBuffer(buf, 0, rb, 0, N * 4);
+    device.queue.submit([enc.finish()]);
+    await rb.mapAsync(GPUMapMode.READ);
+    const r = new Uint32Array(rb.getMappedRange());
+    let bad = 0; for (let k = 0; k < N; k++) bad += r[k] !== ((k * k) >>> 0);
+    rb.unmap();
+    const err = await device.popErrorScope();
+    if (err) say('INFO compute error: ' + err.message);
+    check(!err && bad === 0, `WebGPU compute: ${N} squares right (${bad} wrong)`);
+  }
+
+  // drawing: a gradient triangle covering the target, read back
+  {
+    const W = 256;
+    device.pushErrorScope('validation');
+    const mod = device.createShaderModule({ code: `
+      struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+        let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+        return V(vec4f(xy * 2.0 - 1.0, 0.0, 1.0), vec2f(xy.x, 1.0 - xy.y));
+      }
+      @fragment fn fs(v: V) -> @location(0) vec4f { return vec4f(v.uv, 0.5, 1.0); }` });
+    const pipe = await device.createRenderPipelineAsync({ layout: 'auto',
+      vertex: { module: mod, entryPoint: 'vs' },
+      fragment: { module: mod, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
+      multisample: { count: 4 } });
+    const ms = device.createTexture({ size: [W, W], format: 'rgba8unorm', sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    const tex = device.createTexture({ size: [W, W], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    const rb = device.createBuffer({ size: W * W * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({ colorAttachments: [{ view: ms.createView(), resolveTarget: tex.createView(),
+      loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'discard' }] });
+    pass.setPipeline(pipe); pass.draw(3); pass.end();
+    enc.copyTextureToBuffer({ texture: tex }, { buffer: rb, bytesPerRow: W * 4 }, [W, W]);
+    device.queue.submit([enc.finish()]);
+    await rb.mapAsync(GPUMapMode.READ);
+    const p = new Uint8Array(rb.getMappedRange());
+    let bad = 0;
+    for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
+      const o = (y * W + x) * 4, ex = (x + 0.5) / W * 255, ey = (y + 0.5) / W * 255;
+      if (Math.abs(p[o] - ex) > 2 || Math.abs(p[o + 1] - ey) > 2 || Math.abs(p[o + 2] - 128) > 2 || p[o + 3] !== 255) bad++;
+    }
+    rb.unmap();
+    const err = await device.popErrorScope();
+    if (err) say('INFO drawing error: ' + err.message);
+    check(!err && bad === 0, `WebGPU drawing, 4x MSAA resolved: every pixel of the gradient right (${bad} wrong)`);
+  }
+  // presenting: 600 frames of an animated canvas, frame gaps from
+  // requestAnimationFrame (at 120 Hz the gaps should be 8.33 ms, evenly)
+  {
+    const canvas = document.createElement('canvas');
+    canvas.width = 800; canvas.height = 450; document.body.appendChild(canvas);
+    const ctx = canvas.getContext('webgpu');
+    const fmt = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device, format: fmt, alphaMode: 'opaque' });
+    const mod = device.createShaderModule({ code: `
+      @group(0) @binding(0) var<uniform> t: f32;
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+        let a = t * 3.0 + f32(i) * 2.0944;
+        return vec4f(0.6 * cos(a), 0.6 * sin(a) * 16.0 / 9.0, 0.0, 1.0);
+      }
+      @fragment fn fs() -> @location(0) vec4f { return vec4f(0.9, 0.5 + 0.4 * sin(t * 5.0), 0.2, 1.0); }` });
+    const pipe = device.createRenderPipeline({ layout: 'auto', vertex: { module: mod, entryPoint: 'vs' },
+      fragment: { module: mod, entryPoint: 'fs', targets: [{ format: fmt }] } });
+    const ub = device.createBuffer({ size: 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const bg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ub } }] });
+    const stamps = [];
+    await new Promise(done => {
+      const frame = ts => {
+        stamps.push(ts);
+        device.queue.writeBuffer(ub, 0, new Float32Array([ts / 1000]));
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(),
+          loadOp: 'clear', clearValue: [0.05, 0.05, 0.1, 1], storeOp: 'store' }] });
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
+        device.queue.submit([enc.finish()]);
+        if (stamps.length < 601) requestAnimationFrame(frame); else done();
+      };
+      requestAnimationFrame(frame);
+    });
+    const gaps = stamps.slice(1).map((v, k) => v - stamps[k]).slice(60); // the first second settles
+    const mean = gaps.reduce((a, b) => a + b, 0) / gaps.length;
+    const sd = Math.sqrt(gaps.reduce((a, b) => a + (b - mean) ** 2, 0) / gaps.length);
+    const max = Math.max(...gaps), over = gaps.filter(g => g > mean * 1.5).length;
+    say(`INFO WebGPU canvas: ${gaps.length} frames, gap ${mean.toFixed(2)} ms ± ${sd.toFixed(2)} (${(1000 / mean).toFixed(1)} fps), longest ${max.toFixed(1)} ms, ${over} over 1.5x`);
+    check(over <= gaps.length / 100, 'WebGPU canvas presents evenly (at most 1% of frame gaps over 1.5x the mean)');
+  }
+  check(!lost, 'WebGPU device not lost');
+}
+// the counts also go in the window title, for a browser started without logging
+run().catch(e => say('FAIL exception: ' + e)).finally(() => {
+  say('DONE');
+  const n = w => out.textContent.split('\n').filter(l => l.startsWith(w)).length;
+  document.title = `lyon WebGPU check: ${n('PASS ')} PASS, ${n('FAIL ')} FAIL`;
+});
+</script></body></html>

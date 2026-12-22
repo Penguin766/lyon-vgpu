@@ -1,0 +1,455 @@
+From cce2019a73337d3db530cf576884c42510d36d21 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 01:45:36 +0100
+Subject: [PATCH] vkd3d: report timestamps at VKD3D_TIMESTAMP_FREQUENCY
+
+A Windows guest running D3D12 over a paravirtual stack takes the
+timestamp frequency and clock calibration from its kernel driver, which
+reports the guest's performance counter (10 MHz), while the timestamps
+themselves come from the host GPU (100 MHz on RADV/RDNA2): every GPU
+timing the guest makes reads 10x too long.
+
+With VKD3D_TIMESTAMP_FREQUENCY set, the queue reports that frequency and
+timestamps are converted to it: on the GPU after ResolveQueryData, on
+the CPU for CPU-resolve heaps, and in GetClockCalibration. Unset, nothing
+changes.
+
+test_query_timestamp_frequency: timestamps on either side of a queue wait
+the CPU releases 200 ms later measure about 200 ms at the reported
+frequency.
+---
+ libs/vkd3d/command.c                          | 74 ++++++++++++++++++-
+ libs/vkd3d/device.c                           | 32 ++++++++
+ libs/vkd3d/meson.build                        |  1 +
+ libs/vkd3d/meta.c                             | 16 ++++
+ libs/vkd3d/resource.c                         |  8 ++
+ libs/vkd3d/shaders/cs_rescale_timestamps.comp | 32 ++++++++
+ libs/vkd3d/vkd3d_private.h                    | 24 ++++++
+ libs/vkd3d/vkd3d_shaders.h                    |  1 +
+ tests/d3d12_query.c                           | 69 +++++++++++++++++
+ tests/d3d12_tests.h                           |  1 +
+ 10 files changed, 257 insertions(+), 1 deletion(-)
+ create mode 100644 libs/vkd3d/shaders/cs_rescale_timestamps.comp
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 611e373b..eccdbdd8 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -16776,6 +16776,71 @@ static void d3d12_command_list_resolve_binary_occlusion_queries(struct d3d12_com
+     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+ }
+ 
++/* Timestamps just copied to dst_va, scaled to VKD3D_TIMESTAMP_FREQUENCY
++ * in place. The copy is in the COPY stage; the result is left for the COPY
++ * stage, as the binary occlusion resolve leaves its own. */
++static void d3d12_command_list_rescale_timestamps(struct d3d12_command_list *list,
++        VkDeviceAddress dst_va, uint32_t count)
++{
++    const struct vkd3d_query_ops *query_ops = &list->device->meta_ops.query;
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    struct vkd3d_timestamp_rescale_args args;
++    VkMemoryBarrier2 vk_barrier;
++    VkDependencyInfo dep_info;
++    static bool warned;
++
++    if (!(list->vk_queue_flags & VK_QUEUE_COMPUTE_BIT))
++    {
++        if (!warned)
++        {
++            warned = true;
++            FIXME("Timestamps resolved on a queue without compute are left at the GPU's rate.\n");
++        }
++        return;
++    }
++
++    d3d12_command_list_invalidate_current_pipeline(list, true);
++
++    memset(&dep_info, 0, sizeof(dep_info));
++    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++    dep_info.memoryBarrierCount = 1;
++    dep_info.pMemoryBarriers = &vk_barrier;
++
++    memset(&vk_barrier, 0, sizeof(vk_barrier));
++    vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++    vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    vk_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++    vk_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
++
++    d3d12_command_list_reset_transfer_waw_tracking(list);
++
++    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
++
++    VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer,
++            VK_PIPELINE_BIND_POINT_COMPUTE, query_ops->vk_rescale_timestamps_pipeline));
++
++    memset(&args, 0, sizeof(args));
++    args.va = dst_va;
++    args.query_count = count;
++    args.num = list->device->timestamp_rescale_num;
++    args.den = list->device->timestamp_rescale_den;
++
++    d3d12_command_list_meta_push_data(list, list->cmd.vk_command_buffer,
++            query_ops->vk_rescale_timestamps_pipeline_layout,
++            VK_SHADER_STAGE_COMPUTE_BIT, sizeof(args), &args);
++
++    VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer,
++            vkd3d_compute_workgroup_count(count, VKD3D_QUERY_OP_WORKGROUP_SIZE), 1, 1));
++
++    vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++    vk_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
++    vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    vk_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
++
++    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
++}
++
+ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_list_iface *iface,
+         ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start_index, UINT query_count,
+         ID3D12Resource *dst_buffer, UINT64 aligned_dst_buffer_offset)
+@@ -16841,6 +16906,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
+         VK_CALL(vkCmdCopyQueryPoolResults(list->cmd.vk_command_buffer, query_heap->vk_query_pool,
+                 start_index, query_count, buffer->res.vk_buffer, buffer->mem.offset + aligned_dst_buffer_offset,
+                 stride, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
++
++        if (list->device->timestamp_rescale_den && (type == D3D12_QUERY_TYPE_TIMESTAMP))
++            d3d12_command_list_rescale_timestamps(list, buffer->res.va + aligned_dst_buffer_offset, query_count);
+     }
+ 
+     VKD3D_BREADCRUMB_TAG("QueryResolve [Type, StartIndex, QueryCount, DstOffset, QueryHeapCookie, DstBuffer]");
+@@ -23244,7 +23312,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_queue_GetTimestampFrequency(ID3D1
+         return E_FAIL;
+     }
+ 
+-    *frequency = 1000000000 / device->vk_info.device_limits.timestampPeriod;
++    *frequency = device->timestamp_frequency;
+ 
+     return S_OK;
+ }
+@@ -23325,6 +23393,10 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_queue_GetClockCalibration(ID3D12C
+     }
+ #endif
+ 
++    if (device->timestamp_rescale_den)
++        timestamps[0] = vkd3d_rescale_timestamp(timestamps[0],
++                device->timestamp_rescale_num, device->timestamp_rescale_den);
++
+     *gpu_timestamp = timestamps[0];
+     *cpu_timestamp = timestamps[1];
+     return S_OK;
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index ef4dbb7e..52dd5a61 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -11512,6 +11512,36 @@ static void d3d12_device_reserve_internal_sparse_queue(struct d3d12_device *devi
+     }
+ }
+ 
++static void d3d12_device_init_timestamp_frequency(struct d3d12_device *device)
++{
++    float period = device->vk_info.device_limits.timestampPeriod;
++    uint64_t native, wanted;
++    char env[32];
++
++    native = period > 0.0f ? (uint64_t)(1000000000.0 / period + 0.5) : 0;
++    device->timestamp_frequency = native;
++    device->timestamp_rescale_num = 0;
++    device->timestamp_rescale_den = 0;
++
++    if (!vkd3d_get_env_var("VKD3D_TIMESTAMP_FREQUENCY", env, sizeof(env)))
++        return;
++
++    wanted = strtoull(env, NULL, 0);
++    if (!wanted || !native || wanted > UINT32_MAX || native > UINT32_MAX)
++    {
++        ERR("Ignoring VKD3D_TIMESTAMP_FREQUENCY=%s (the GPU counts at %"PRIu64" Hz).\n", env, native);
++        return;
++    }
++
++    device->timestamp_frequency = wanted;
++    if (wanted != native)
++    {
++        device->timestamp_rescale_num = wanted;
++        device->timestamp_rescale_den = native;
++    }
++    INFO("Timestamps reported at %"PRIu64" Hz; the GPU counts at %"PRIu64" Hz.\n", wanted, native);
++}
++
+ static HRESULT d3d12_device_init(struct d3d12_device *device,
+         struct vkd3d_instance *instance, const struct vkd3d_device_create_info *create_info)
+ {
+@@ -11603,6 +11633,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+     if (FAILED(hr = d3d12_device_create_sparse_init_timeline(device)))
+         goto out_cleanup_sampler_state;
+ 
++    d3d12_device_init_timestamp_frequency(device);
++
+     if (FAILED(hr = vkd3d_meta_ops_init(&device->meta_ops, device)))
+         goto out_cleanup_sparse_timeline;
+ 
+diff --git a/libs/vkd3d/meson.build b/libs/vkd3d/meson.build
+index 68e358f0..25d407c4 100644
+--- a/libs/vkd3d/meson.build
++++ b/libs/vkd3d/meson.build
+@@ -20,6 +20,7 @@ vkd3d_shaders =[
+   'shaders/cs_resolve_binary_queries.comp',
+   'shaders/cs_resolve_predicate.comp',
+   'shaders/cs_resolve_query.comp',
++  'shaders/cs_rescale_timestamps.comp',
+ 
+   'shaders/fs_copy_image_float.frag',
+   'shaders/fs_copy_image_uint.frag',
+diff --git a/libs/vkd3d/meta.c b/libs/vkd3d/meta.c
+index 9be2b2f1..fa2ffa4e 100644
+--- a/libs/vkd3d/meta.c
++++ b/libs/vkd3d/meta.c
+@@ -1561,6 +1561,8 @@ static void vkd3d_query_ops_cleanup(struct vkd3d_query_ops *meta_query_ops,
+     VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_query_ops->vk_gather_pipeline_layout, NULL));
+     VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_query_ops->vk_resolve_pipeline_layout, NULL));
+     VK_CALL(vkDestroyPipeline(device->vk_device, meta_query_ops->vk_resolve_binary_pipeline, NULL));
++    VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_query_ops->vk_rescale_timestamps_pipeline_layout, NULL));
++    VK_CALL(vkDestroyPipeline(device->vk_device, meta_query_ops->vk_rescale_timestamps_pipeline, NULL));
+ }
+ 
+ static HRESULT vkd3d_query_ops_init(struct vkd3d_query_ops *meta_query_ops,
+@@ -1609,6 +1611,20 @@ static HRESULT vkd3d_query_ops_init(struct vkd3d_query_ops *meta_query_ops,
+             &meta_query_ops->vk_resolve_binary_pipeline)) < 0)
+         goto fail;
+ 
++    if (device->timestamp_rescale_den)
++    {
++        push_constant_range.size = sizeof(struct vkd3d_timestamp_rescale_args);
++
++        if ((vr = vkd3d_meta_create_pipeline_layout(device, 0, NULL,
++                &push_constant_range, &meta_query_ops->vk_rescale_timestamps_pipeline_layout)) < 0)
++            goto fail;
++
++        if ((vr = vkd3d_meta_create_compute_pipeline(device, sizeof(cs_rescale_timestamps), cs_rescale_timestamps,
++                meta_query_ops->vk_rescale_timestamps_pipeline_layout, NULL, true, NULL,
++                &meta_query_ops->vk_rescale_timestamps_pipeline)) < 0)
++            goto fail;
++    }
++
+     return S_OK;
+ 
+ fail:
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 4e95f0d9..fc1b7346 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -10863,6 +10863,14 @@ HRESULT d3d12_query_heap_resolve_cpu(struct d3d12_query_heap *heap, D3D12_QUERY_
+             memset(data, 0, query_size * count);
+             vr = VK_SUCCESS;
+         }
++        else if (vr == VK_SUCCESS && type == D3D12_QUERY_TYPE_TIMESTAMP && heap->device->timestamp_rescale_den)
++        {
++            uint64_t *values = data;
++
++            for (i = 0; i < count; i++)
++                values[i] = vkd3d_rescale_timestamp(values[i],
++                        heap->device->timestamp_rescale_num, heap->device->timestamp_rescale_den);
++        }
+ 
+         return hresult_from_vk_result(vr);
+     }
+diff --git a/libs/vkd3d/shaders/cs_rescale_timestamps.comp b/libs/vkd3d/shaders/cs_rescale_timestamps.comp
+new file mode 100644
+index 00000000..2724bdbf
+--- /dev/null
++++ b/libs/vkd3d/shaders/cs_rescale_timestamps.comp
+@@ -0,0 +1,32 @@
++#version 450
++
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++
++layout(local_size_x = 64) in;
++
++layout(std430, buffer_reference, buffer_reference_align = 8)
++buffer timestamp_buffer_t {
++  uint64_t values[];
++};
++
++layout(push_constant)
++uniform u_info_t {
++  timestamp_buffer_t timestamps;
++  uint query_count;
++  uint num;
++  uint den;
++};
++
++/* value * num / den without overflowing 64 bits: the remainder times num
++ * stays far below 2^64 for any real clock rate. */
++void main() {
++  uint thread_id = gl_GlobalInvocationID.x;
++
++  if (thread_id < query_count) {
++    uint64_t v = timestamps.values[thread_id];
++    uint64_t q = v / uint64_t(den);
++    uint64_t r = v % uint64_t(den);
++    timestamps.values[thread_id] = q * uint64_t(num) + (r * uint64_t(num)) / uint64_t(den);
++  }
++}
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 2d6880d7..b287b6d5 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1951,6 +1951,11 @@ static inline size_t d3d12_query_heap_type_get_data_size(D3D12_QUERY_HEAP_TYPE h
+     }
+ }
+ 
++static inline uint64_t vkd3d_rescale_timestamp(uint64_t value, uint32_t num, uint32_t den)
++{
++    return (value / den) * num + ((value % den) * num) / den;
++}
++
+ static inline bool d3d12_query_heap_type_is_inline(D3D12_QUERY_HEAP_TYPE heap_type)
+ {
+     return heap_type == D3D12_QUERY_HEAP_TYPE_OCCLUSION ||
+@@ -4899,6 +4904,15 @@ struct vkd3d_query_gather_args
+     uint32_t query_count;
+ };
+ 
++struct vkd3d_timestamp_rescale_args
++{
++    VkDeviceAddress va;
++    uint32_t query_count;
++    uint32_t num;
++    uint32_t den;
++    uint32_t padding;
++};
++
+ struct vkd3d_query_gather_info
+ {
+     VkPipelineLayout vk_pipeline_layout;
+@@ -4912,6 +4926,8 @@ struct vkd3d_query_ops
+     VkPipeline vk_gather_so_statistics_pipeline;
+     VkPipelineLayout vk_resolve_pipeline_layout;
+     VkPipeline vk_resolve_binary_pipeline;
++    VkPipelineLayout vk_rescale_timestamps_pipeline_layout;
++    VkPipeline vk_rescale_timestamps_pipeline;
+ };
+ 
+ struct vkd3d_predicate_command_direct_args_execute_indirect
+@@ -5814,6 +5830,14 @@ struct d3d12_device
+     struct d3d_destruction_notifier destruction_notifier;
+     struct d3d12_caps d3d12_caps;
+ 
++    /* VKD3D_TIMESTAMP_FREQUENCY: the rate the application must see
++     * timestamps at, when that isn't the GPU's own (a guest whose D3D12
++     * runtime takes the frequency from a paravirtual kernel driver).
++     * Timestamps are scaled by num / den; den 0 means as they are. */
++    uint64_t timestamp_frequency;
++    uint32_t timestamp_rescale_num;
++    uint32_t timestamp_rescale_den;
++
+     struct vkd3d_memory_transfer_queue memory_transfers;
+     struct vkd3d_memory_allocator memory_allocator;
+     struct vkd3d_null_rtas_allocation null_rtas_allocation;
+diff --git a/libs/vkd3d/vkd3d_shaders.h b/libs/vkd3d/vkd3d_shaders.h
+index ded6b466..b9c5748d 100644
+--- a/libs/vkd3d/vkd3d_shaders.h
++++ b/libs/vkd3d/vkd3d_shaders.h
+@@ -43,6 +43,7 @@ enum vkd3d_meta_copy_mode
+ #include <cs_clear_uav_image_3d_uint.h>
+ #include <cs_predicate_command.h>
+ #include <cs_resolve_binary_queries.h>
++#include <cs_rescale_timestamps.h>
+ #include <cs_resolve_predicate.h>
+ #include <cs_resolve_query.h>
+ #include <cs_emit_nv_memory_decompression_regions.h>
+diff --git a/tests/d3d12_query.c b/tests/d3d12_query.c
+index d173868b..b80f789e 100644
+--- a/tests/d3d12_query.c
++++ b/tests/d3d12_query.c
+@@ -205,6 +205,75 @@ void test_query_timestamp(void)
+     destroy_test_context(&context);
+ }
+ 
++/* Timestamps on either side of a queue wait the CPU releases 200 ms later
++ * measure about 200 ms at the frequency the queue reports, with
++ * VKD3D_TIMESTAMP_FREQUENCY set or not. */
++void test_query_timestamp_frequency(void)
++{
++    UINT64 timestamp_frequency, timestamps[2];
++    ID3D12GraphicsCommandList *command_list;
++    D3D12_QUERY_HEAP_DESC heap_desc;
++    struct test_context_desc desc;
++    ID3D12QueryHeap *query_heap;
++    struct resource_readback rb;
++    struct test_context context;
++    ID3D12CommandQueue *queue;
++    ID3D12Resource *resource;
++    ID3D12Device *device;
++    ID3D12Fence *fence;
++    double ms;
++    HRESULT hr;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.no_render_target = true;
++    if (!init_test_context(&context, &desc))
++        return;
++    device = context.device;
++    command_list = context.list;
++    queue = context.queue;
++
++    hr = ID3D12CommandQueue_GetTimestampFrequency(queue, &timestamp_frequency);
++    ok(SUCCEEDED(hr) && timestamp_frequency, "Failed to get timestamp frequency, hr %#x.\n", (int)hr);
++
++    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
++    heap_desc.Count = 2;
++    heap_desc.NodeMask = 0;
++    hr = ID3D12Device_CreateQueryHeap(device, &heap_desc, &IID_ID3D12QueryHeap, (void **)&query_heap);
++    ok(SUCCEEDED(hr), "Failed to create query heap, hr %#x.\n", (int)hr);
++    hr = ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence);
++    ok(SUCCEEDED(hr), "Failed to create fence, hr %#x.\n", (int)hr);
++    resource = create_readback_buffer(device, sizeof(timestamps));
++
++    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
++    ID3D12GraphicsCommandList_Close(command_list);
++    exec_command_list(queue, command_list);
++    ID3D12CommandQueue_Wait(queue, fence, 1);
++    reset_command_list(command_list, context.allocator);
++    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
++    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
++            D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, resource, 0);
++    ID3D12GraphicsCommandList_Close(command_list);
++    exec_command_list(queue, command_list);
++    vkd3d_sleep(200);
++    ID3D12Fence_Signal(fence, 1);
++    wait_queue_idle(device, queue);
++
++    reset_command_list(command_list, context.allocator);
++    get_buffer_readback_with_command_list(resource, DXGI_FORMAT_UNKNOWN, &rb, queue, command_list);
++    timestamps[0] = get_readback_uint64(&rb, 0, 0);
++    timestamps[1] = get_readback_uint64(&rb, 1, 0);
++    ms = (double)(timestamps[1] - timestamps[0]) * 1000.0 / (double)timestamp_frequency;
++    trace("%.1f ms between the timestamps at %"PRIu64" Hz.\n", ms, timestamp_frequency);
++    ok(ms > 150.0 && ms < 400.0, "Expected about 200 ms between the timestamps at %"PRIu64" Hz, got %.1f ms.\n",
++            timestamp_frequency, ms);
++
++    release_resource_readback(&rb);
++    ID3D12Fence_Release(fence);
++    ID3D12QueryHeap_Release(query_heap);
++    ID3D12Resource_Release(resource);
++    destroy_test_context(&context);
++}
++
+ void test_query_pipeline_statistics(void)
+ {
+     D3D12_QUERY_DATA_PIPELINE_STATISTICS *pipeline_statistics;
+diff --git a/tests/d3d12_tests.h b/tests/d3d12_tests.h
+index fba34419..883321cb 100644
+--- a/tests/d3d12_tests.h
++++ b/tests/d3d12_tests.h
+@@ -157,6 +157,7 @@ decl_test(test_atomic_instructions_dxil);
+ decl_test(test_buffer_srv);
+ decl_test(test_create_query_heap);
+ decl_test(test_query_timestamp);
++decl_test(test_query_timestamp_frequency);
+ decl_test(test_query_timestamp_write_after_read);
+ decl_test(test_query_pipeline_statistics);
+ decl_test(test_query_occlusion);
+-- 
+2.56.1
+

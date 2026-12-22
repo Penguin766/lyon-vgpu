@@ -1,0 +1,83 @@
+From ca278846d036f8422d0cd7d7afb6f76cf05f0836 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 00:04:23 +0100
+Subject: [PATCH] virtio-serial: give a port's half-sent buffer back when its
+ client leaves
+
+When the host side of a port closes while QEMU is part-way through one of
+the guest's output buffers (the client stopped reading, or went away
+mid-reply), virtio_serial_close() dropped that buffer with
+virtqueue_detach_element(). That suits a reset or an unplug, where the
+guest forgets its buffers, but here the port lives on: the guest never
+gets the buffer back, so its write never completes. Windows' qemu-ga
+waits on each write without a timeout, so it stopped answering for good
+until the guest restarted. Push the buffer as used instead.
+
+A flush can also run after the client left (a bottom half from the
+write watch): with a socket chardev the write then fails with EIO and no
+watch can be added, so the port stayed throttled with nothing to ever
+unthrottle it, holding a buffer for the next close to lose. Drop the data
+then, as for a port without a backend.
+
+[lyon: seen as qemu-ga hanging during games, when a client that gives up
+after 2 s (lyon-ctl's TUI) left mid-reply.]
+---
+ hw/char/virtio-console.c    | 11 ++++++++++-
+ hw/char/virtio-serial-bus.c | 14 +++++++++++++-
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/hw/char/virtio-console.c b/hw/char/virtio-console.c
+index cd42cbe76..9049c2405 100644
+--- a/hw/char/virtio-console.c
++++ b/hw/char/virtio-console.c
+@@ -96,12 +96,21 @@ static ssize_t flush_buf(VirtIOSerialPort *port,
+          * use throttling on host side.
+          */
+         if (!k->is_console) {
+-            virtio_serial_throttle_port(port, true);
+             if (!vcon->watch) {
+                 vcon->watch = qemu_chr_fe_add_watch(&vcon->chr,
+                                                     G_IO_OUT|G_IO_HUP,
+                                                     chr_write_unblocked, vcon);
+             }
++            if (!vcon->watch) {
++                /*
++                 * No watch: the backend has no connection (a socket
++                 * whose client went away fails writes with EIO), so
++                 * nothing would ever unthrottle the port.  Drop the data,
++                 * as for a port without a backend.
++                 */
++                return len;
++            }
++            virtio_serial_throttle_port(port, true);
+         }
+     }
+     return ret;
+diff --git a/hw/char/virtio-serial-bus.c b/hw/char/virtio-serial-bus.c
+index cfc48fc1d..bb547e923 100644
+--- a/hw/char/virtio-serial-bus.c
++++ b/hw/char/virtio-serial-bus.c
+@@ -345,7 +345,19 @@ int virtio_serial_close(VirtIOSerialPort *port)
+      * consume, reset the throttling flag and discard the data.
+      */
+     port->throttled = false;
+-    discard_throttle_data(port);
++    /*
++     * Hand the guest back, as used, the buffer we were part-way through.
++     * Detaching it (discard_throttle_data) is for a reset or an unplug,
++     * where the guest forgets its buffers: here the port lives on, and a
++     * buffer the guest never gets back is a write that never completes.
++     * Windows' qemu-ga waits on that write without a timeout, so a client
++     * that went away mid-reply hung it until the guest restarted.
++     */
++    if (port->elem) {
++        virtqueue_push(port->ovq, port->elem, 0);
++        g_free(port->elem);
++        port->elem = NULL;
++    }
+     discard_vq_data(port->ovq, VIRTIO_DEVICE(port->vser));
+ 
+     send_control_event(port->vser, port->id, VIRTIO_CONSOLE_PORT_OPEN, 0);
+-- 
+2.56.1
+

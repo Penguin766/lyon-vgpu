@@ -1,0 +1,217 @@
+From d2c18d4d912ad9cfd289796d251375854ba6bb11 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Mon, 21 Dec 2026 22:58:06 +0100
+Subject: [PATCH 18/18] ui/dbus: send a GL scanout without a modifier as a
+ linear copy
+
+virtio-gpu-gl scans a virgl resource out as a GL texture, which the D-Bus
+listener exports with EGL. On radeonsi such a texture exports with
+DRM_FORMAT_MOD_INVALID: its layout (DCC) is one only the GL driver knows,
+and a Vulkan client cannot import it. Windows' viogpu3d scans out such
+resources for about a second of the boot, and a Vulkan client kept its
+previous frame meanwhile.
+
+Copy such a scanout into a linear GBM buffer and send that, copying again
+at each update. Only textures are kept between calls, since all of QEMU's
+GL contexts share them; the framebuffers of a copy are made for it. The
+copy is freed when the guest next scans out a dmabuf. Scanouts with a
+modifier go out as before.
+
+[on QEMU 11: a QemuDmaBuf owns its fds, and the copy is sent with
+dbus_call_scanout_dmabuf(), so a ScanoutDMABUF2 listener gets it too]
+---
+ ui/dbus-listener.c | 131 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 131 insertions(+)
+
+diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
+index b29a66d1402..d33ce677629 100644
+--- a/ui/dbus-listener.c
++++ b/ui/dbus-listener.c
+@@ -29,6 +29,9 @@
+ #include "glib.h"
+ #ifdef G_OS_UNIX
+ #include <gio/gunixfdlist.h>
++#ifdef CONFIG_GBM
++#include "standard-headers/drm/drm_fourcc.h"
++#endif
+ #endif
+ #ifdef WIN32
+ #include <d3d11.h>
+@@ -79,6 +82,19 @@ struct _DBusDisplayListener {
+      * layout a Vulkan client cannot import without a modifier.
+      */
+     bool memory_surfaces;
++#ifdef CONFIG_GBM
++    /*
++     * A GL scanout texture that EGL exports without a modifier has a layout
++     * only its GL driver knows (radeonsi's, with DCC), which a Vulkan client
++     * cannot import. Such a scanout goes out as a copy in a linear buffer,
++     * copied again at each update. Only textures are kept, which all of
++     * QEMU's GL contexts share: the framebuffers of a copy are made for it.
++     */
++    bool linear_copy;
++    uint32_t linear_src_tex;
++    struct gbm_bo *linear_bo;
++    QemuDmaBuf *linear_dmabuf;
++#endif
+ 
+     bool ds_mapped;
+     bool can_share_map;
+@@ -132,6 +148,9 @@ static void dbus_scanout_disable(DisplayChangeListener *dcl)
+     ddl->scanout_dmabuf = NULL;
+     ddl_discard_display_messages(ddl);
+ 
++#ifdef CONFIG_GBM
++    ddl->linear_copy = false;
++#endif
+     qemu_dbus_display1_listener_call_disable(
+         ddl->proxy, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+ }
+@@ -427,11 +446,107 @@ static bool dbus_call_scanout_dmabuf(DBusDisplayListener *ddl,
+     return true;
+ }
+ 
++static void ddl_linear_free(DBusDisplayListener *ddl)
++{
++    ddl->linear_copy = false;
++    ddl->linear_src_tex = 0;
++    if (ddl->linear_dmabuf) {
++        if (ddl->scanout_dmabuf == ddl->linear_dmabuf) {
++            ddl->scanout_dmabuf = NULL;
++        }
++        egl_dmabuf_release_texture(ddl->linear_dmabuf);
++        /* closes the buffer's fd */
++        g_clear_pointer(&ddl->linear_dmabuf, qemu_dmabuf_free);
++    }
++    g_clear_pointer(&ddl->linear_bo, gbm_bo_destroy);
++}
++
++/* Copies the scanout texture into the linear buffer; false if there is none. */
++static bool ddl_linear_blit(DBusDisplayListener *ddl)
++{
++    egl_fb src = EGL_FB_INIT, dst = EGL_FB_INIT;
++    uint32_t w, h;
++
++    if (!ddl->linear_copy) {
++        return false;
++    }
++    w = qemu_dmabuf_get_backing_width(ddl->linear_dmabuf);
++    h = qemu_dmabuf_get_backing_height(ddl->linear_dmabuf);
++    egl_fb_setup_for_tex(&src, w, h, ddl->linear_src_tex, false);
++    egl_fb_setup_for_tex(&dst, w, h,
++                         qemu_dmabuf_get_texture(ddl->linear_dmabuf), false);
++    egl_fb_blit(&dst, &src, false);
++    egl_fb_destroy(&src);
++    egl_fb_destroy(&dst);
++    /* the client reads the buffer at once, with no fence to wait on */
++    glFinish();
++    return true;
++}
++
++static void dbus_scanout_texture_linear(DBusDisplayListener *ddl,
++                                        uint32_t tex_id, bool y_0_top,
++                                        uint32_t backing_width,
++                                        uint32_t backing_height,
++                                        uint32_t x, uint32_t y,
++                                        uint32_t w, uint32_t h,
++                                        uint32_t fourcc)
++{
++    if (!ddl->linear_dmabuf ||
++        qemu_dmabuf_get_backing_width(ddl->linear_dmabuf) != backing_width ||
++        qemu_dmabuf_get_backing_height(ddl->linear_dmabuf) != backing_height ||
++        qemu_dmabuf_get_fourcc(ddl->linear_dmabuf) != fourcc ||
++        qemu_dmabuf_get_x(ddl->linear_dmabuf) != x ||
++        qemu_dmabuf_get_y(ddl->linear_dmabuf) != y ||
++        qemu_dmabuf_get_width(ddl->linear_dmabuf) != w ||
++        qemu_dmabuf_get_height(ddl->linear_dmabuf) != h ||
++        qemu_dmabuf_get_y0_top(ddl->linear_dmabuf) != y_0_top) {
++        uint32_t offset = 0, stride;
++        int fd;
++
++        ddl_linear_free(ddl);
++        ddl->linear_bo = gbm_bo_create(qemu_egl_rn_gbm_dev, backing_width,
++                                       backing_height, fourcc,
++                                       GBM_BO_USE_RENDERING |
++                                       GBM_BO_USE_LINEAR);
++        if (!ddl->linear_bo) {
++            error_report("%s: no linear buffer for a %ux%u scanout",
++                         __func__, backing_width, backing_height);
++            return;
++        }
++        fd = gbm_bo_get_fd(ddl->linear_bo);
++        if (fd < 0) {
++            error_report("%s: no fd for the linear buffer", __func__);
++            ddl_linear_free(ddl);
++            return;
++        }
++        stride = gbm_bo_get_stride(ddl->linear_bo);
++        ddl->linear_dmabuf = qemu_dmabuf_new(w, h, &offset, &stride,
++                                             x, y, backing_width,
++                                             backing_height, fourcc,
++                                             DRM_FORMAT_MOD_LINEAR, &fd, 1,
++                                             false, y_0_top);
++        egl_dmabuf_import_texture(ddl->linear_dmabuf);
++        if (!qemu_dmabuf_get_texture(ddl->linear_dmabuf)) {
++            error_report("%s: cannot import the linear buffer", __func__);
++            ddl_linear_free(ddl);
++            return;
++        }
++    }
++    ddl->linear_src_tex = tex_id;
++    ddl->linear_copy = true;
++    ddl_linear_blit(ddl);
++    /* the buffer is ours, never released through the console */
++    dbus_call_scanout_dmabuf(ddl, ddl->linear_dmabuf);
++    ddl->scanout_dmabuf = NULL;
++}
++
+ static void dbus_scanout_dmabuf(DisplayChangeListener *dcl,
+                                 QemuDmaBuf *dmabuf)
+ {
+     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+ 
++    /* the guest's driver has the scanout: the boot's copy is done with */
++    ddl_linear_free(ddl);
+     if (dbus_call_scanout_dmabuf(ddl, dmabuf)) {
+         ddl->scanout_dmabuf = dmabuf;
+     }
+@@ -634,6 +749,16 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
+         error_report("%s: failed to export dmabuf for texture", __func__);
+         return;
+     }
++    if (modifier == DRM_FORMAT_MOD_INVALID) {
++        for (int i = 0; i < num_planes; i++) {
++            close(fd[i]);
++        }
++        dbus_scanout_texture_linear(ddl, tex_id, backing_y_0_top,
++                                    backing_width, backing_height,
++                                    x, y, w, h, fourcc);
++        return;
++    }
++    ddl_linear_free(ddl);
+     dmabuf = qemu_dmabuf_new(w, h, offset, stride, x, y, backing_width,
+                              backing_height, fourcc, modifier, fd, num_planes,
+                              false, backing_y_0_top);
+@@ -741,6 +866,9 @@ static void dbus_scanout_update(DisplayChangeListener *dcl,
+                                 uint32_t x, uint32_t y,
+                                 uint32_t w, uint32_t h)
+ {
++#ifdef CONFIG_GBM
++    ddl_linear_blit(container_of(dcl, DBusDisplayListener, dcl));
++#endif
+     dbus_call_update_gl(dcl, x, y, w, h);
+ }
+ 
+@@ -1008,6 +1136,9 @@ dbus_display_listener_dispose(GObject *object)
+     DBusDisplayListener *ddl = DBUS_DISPLAY_LISTENER(object);
+ 
+     qemu_console_unregister_listener(&ddl->dcl);
++#ifdef CONFIG_GBM
++    ddl_linear_free(ddl);
++#endif
+     g_clear_object(&ddl->conn);
+     g_clear_pointer(&ddl->bus_name, g_free);
+     g_clear_object(&ddl->proxy);
+-- 
+2.56.1
+

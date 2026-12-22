@@ -1,0 +1,117 @@
+From 6574249014692eeb840eaea83e46f31b755b7346 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Mon, 21 Dec 2026 20:31:29 +0100
+Subject: [PATCH] neptune: NPT_CAPSET_DXIL sets or clears the DXIL capset bit
+
+The DXIL bit is claimed for a backend the UMD's DXIL path is validated
+on, which no Linux backend is by default. A deployment that has done that
+validation (or wants it off) had only NPT_CAPSET_CAPS, which replaces the
+whole word, the probed D3D12 bit included, so it has to restate every bit
+and goes wrong on a host where the probe would have answered otherwise.
+
+NPT_CAPSET_DXIL=1 sets the DXIL bit on the derived word and =0 clears it;
+NPT_CAPSET_CAPS, when set, still replaces the whole word.
+---
+ src/neptune/npt_common.c   |  6 ++++++
+ src/neptune/npt_common.h   |  6 +++++-
+ src/neptune/npt_renderer.c | 12 ++++++++++--
+ tests/test_neptune_init.c  | 16 ++++++++++++++++
+ 4 files changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/src/neptune/npt_common.c b/src/neptune/npt_common.c
+index 81a93a86..97419885 100644
+--- a/src/neptune/npt_common.c
++++ b/src/neptune/npt_common.c
+@@ -42,6 +42,12 @@ npt_capset_d3d12_override(void)
+    return debug_get_num_option("NPT_CAPSET_D3D12", -1);
+ }
+ 
++long
++npt_capset_dxil_override(void)
++{
++   return debug_get_num_option("NPT_CAPSET_DXIL", -1);
++}
++
+ long
+ npt_capset_caps_override(void)
+ {
+diff --git a/src/neptune/npt_common.h b/src/neptune/npt_common.h
+index f098cb0e..823a1065 100644
+--- a/src/neptune/npt_common.h
++++ b/src/neptune/npt_common.h
+@@ -79,10 +79,14 @@ npt_debug_init(void);
+ /* Capset answers a split deployment has to supply by hand, since the
+  * process filling the capset cannot observe the render server's backend.
+  * Negative when unset: NPT_CAPSET_D3D12 is a 0/1 standing in for the
+- * D3D12 probe, NPT_CAPSET_CAPS the whole caps word. */
++ * D3D12 probe, NPT_CAPSET_DXIL a 0/1 that clears or sets the DXIL bit on
++ * the derived word, NPT_CAPSET_CAPS the whole caps word. */
+ long
+ npt_capset_d3d12_override(void);
+ 
++long
++npt_capset_dxil_override(void);
++
+ long
+ npt_capset_caps_override(void);
+ 
+diff --git a/src/neptune/npt_renderer.c b/src/neptune/npt_renderer.c
+index b7ff91f3..8c57ed00 100644
+--- a/src/neptune/npt_renderer.c
++++ b/src/neptune/npt_renderer.c
+@@ -74,8 +74,10 @@ npt_capset_probe_d3d12(void)
+  * QEMU's environment propagates down.  Mirror that parse and answer from
+  * a fixed per-backend table.
+  *
+- * npt_capset_caps_override replaces the whole derived word, the D3D12
+- * bit included, where that mirroring cannot hold.
++ * npt_capset_dxil_override sets or clears the DXIL bit alone, for a
++ * deployment that has validated (or ruled out) the UMD's DXIL path on its
++ * backend; npt_capset_caps_override replaces the whole derived word, the
++ * D3D12 bit included, where that mirroring cannot hold.
+  */
+ static uint32_t
+ npt_capset_backend_caps(void)
+@@ -124,6 +126,12 @@ npt_get_capset(void *capset, UNUSED uint32_t flags)
+          c->caps_flags |= VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D12;
+       c->caps_flags |= npt_capset_backend_caps();
+ 
++      const long dxil = npt_capset_dxil_override();
++      if (dxil == 0)
++         c->caps_flags &= ~VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL;
++      else if (dxil > 0)
++         c->caps_flags |= VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL;
++
+       const long override = npt_capset_caps_override();
+       if (override >= 0)
+          c->caps_flags = (uint32_t)override;
+diff --git a/tests/test_neptune_init.c b/tests/test_neptune_init.c
+index 716e2e4b..697096fa 100644
+--- a/tests/test_neptune_init.c
++++ b/tests/test_neptune_init.c
+@@ -111,6 +111,22 @@ test_neptune_get_capset(void)
+    EXPECT((caps.caps_flags & backend_bits) == dxmt_bits);
+    unsetenv("NPT_BACKEND");
+ 
++   /* NPT_CAPSET_DXIL sets or clears the DXIL bit alone. */
++   virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_NEPTUNE, 0, &caps);
++   const uint32_t derived = caps.caps_flags;
++   setenv("NPT_CAPSET_DXIL", "1", 1);
++   virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_NEPTUNE, 0, &caps);
++   EXPECT(caps.caps_flags == (derived | VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL));
++   setenv("NPT_CAPSET_DXIL", "0", 1);
++   virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_NEPTUNE, 0, &caps);
++   EXPECT(caps.caps_flags == (derived & ~VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL));
++   /* the whole-word override still wins */
++   setenv("NPT_CAPSET_CAPS", "0x22", 1);
++   virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_NEPTUNE, 0, &caps);
++   EXPECT(caps.caps_flags == 0x22u);
++   unsetenv("NPT_CAPSET_CAPS");
++   unsetenv("NPT_CAPSET_DXIL");
++
+    /* NPT_CAPSET_CAPS overrides the whole word. */
+    setenv("NPT_CAPSET_CAPS", "0x22", 1);
+    virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_NEPTUNE, 0, &caps);
+-- 
+2.56.1
+

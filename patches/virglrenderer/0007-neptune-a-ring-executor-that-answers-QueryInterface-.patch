@@ -1,0 +1,1955 @@
+From 86043d5ff18e89896d1e9eaa61241be2e14dd07b Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 20:54:43 +0100
+Subject: [PATCH] neptune: a ring executor that answers QueryInterface ahead of
+ recording
+
+The guest's UMD waits for the ring head to pass a command before it
+reads the reply, spinning about 45 us and then sleeping 1 ms at a time.
+A D3D12 program that creates command lists as it records (AMD's
+Cauldron samples: one per render module per frame) sends a
+QueryInterface for each new list right behind the previous list's
+recording, so the reply waited for that recording to replay on the
+host: in the FidelityFX FSR sample about 125 times a second, each a
+millisecond of guest sleep.
+
+With NPT_RING_EXECUTOR=1 each ring gets a second thread. The decode
+thread copies every reply-less D3D12 command and COM_RELEASE to it and
+lets the head pass at once; it runs SET_REPLY_STREAM, QueryInterface
+and ID3D12Device::CreateCommandList itself, ahead of what is queued,
+when nothing queued can matter to them (CreateCommandList only when its
+list is parked closed and everything it names exists; QueryInterface
+only when its source exists, its new id is free and no id of the
+source's COM identity has a release queued). Anything else waits for
+the executor to drain and runs as before. A done position, moved in
+ring order as commands finish, replaces the head for peer-ring waits,
+deferred-release watches and WAIT_RING_SEQNO; a list created ahead stays
+out of ExecuteCommandLists until its ring's done position passes it.
+NPT_RING_EXEC_STATS=1 logs once a second how commands were sorted and
+why any could not run ahead.
+
+Off by default. FSR (no vsync): the render thread's recording time
+10.7 -> 2.8 ms a frame, every QueryInterface answered ahead, but the
+frame rate unchanged (69 -> 67-69): frame generation's fence round trip
+and the GPU now hold the frame. lyon-d3d12cost: a direct
+CreateCommandList + Close + Release 88 -> 45 us. lyon-d3dtest passes.
+New test: test_neptune_ring_exec.
+---
+ src/meson.build                |   1 +
+ src/neptune/npt_context.c      |  40 +-
+ src/neptune/npt_context.h      |  33 ++
+ src/neptune/npt_lazy_list.c    |  63 ++-
+ src/neptune/npt_ring.c         | 135 +++++-
+ src/neptune/npt_ring.h         |  31 ++
+ src/neptune/npt_ring_exec.c    | 737 +++++++++++++++++++++++++++++++++
+ src/neptune/npt_ring_exec.h    |  75 ++++
+ tests/meson.build              |   1 +
+ tests/test_neptune_ring_exec.c | 563 +++++++++++++++++++++++++
+ 10 files changed, 1672 insertions(+), 7 deletions(-)
+ create mode 100644 src/neptune/npt_ring_exec.c
+ create mode 100644 src/neptune/npt_ring_exec.h
+ create mode 100644 tests/test_neptune_ring_exec.c
+
+diff --git a/src/meson.build b/src/meson.build
+index a090313d..64e36151 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -123,6 +123,7 @@ neptune_sources = [
+    'neptune/npt_resource.c',
+    'neptune/npt_shared.c',
+    'neptune/npt_ring.c',
++   'neptune/npt_ring_exec.c',
+    'neptune/npt_dispatch.c',
+    'neptune/npt_overrides_toplevel.c',
+    'neptune/npt_overrides_shared_handle.c',
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index d8d8d2b0..a509e9ce 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -723,6 +723,42 @@ npt_context_unregister_locked(struct npt_context *ctx, struct hash_entry *entry)
+                              1, memory_order_release);
+ }
+ 
++int
++npt_context_any_identity_id(struct npt_context *ctx, uint64_t id,
++                            bool (*pred)(void *data, uint64_t id), void *data)
++{
++   if (!id || !ctx || !ctx->object_table)
++      return -1;
++   mtx_lock(&ctx->object_mutex);
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
++   const struct npt_object *e = entry ? entry->data : NULL;
++   int ret = -1;
++   if (e) {
++      ret = pred(data, id) ? 1 : 0;
++      const struct npt_identity *ident =
++         ret || !e->identity ? NULL : npt_identity_find_locked(ctx, e->identity);
++      if (ident) {
++         if (pred(data, ident->primary_id))
++            ret = 1;
++         for (uint32_t i = 0; i < ident->count && !ret; i++)
++            ret = pred(data, ident->ids[i]) ? 1 : 0;
++      }
++   }
++   mtx_unlock(&ctx->object_mutex);
++   return ret;
++}
++
++bool
++npt_context_has_object(struct npt_context *ctx, uint64_t id)
++{
++   if (!id || !ctx || !ctx->object_table)
++      return false;
++   mtx_lock(&ctx->object_mutex);
++   const bool has = _mesa_hash_table_search(ctx->object_table, &id) != NULL;
++   mtx_unlock(&ctx->object_mutex);
++   return has;
++}
++
+ void
+ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+ {
+@@ -1110,7 +1146,7 @@ npt_context_release_object_ordered(struct npt_context *ctx,
+        * yet is waited for (ring_mutex is dropped inside); one that was
+        * destroyed decoded everything it will ever decode. */
+       struct npt_ring *r = npt_ring_lookup_wait_locked(ctx, wait[i].ring_id);
+-      if (!r || npt_seqno_ge(npt_ring_load_head(r), wait[i].seqno))
++      if (!r || npt_seqno_ge(npt_ring_load_done(r), wait[i].seqno))
+          continue;
+       struct npt_ring_watch *w = &d->watch[d->count++];
+       w->release = d;
+@@ -1565,7 +1601,7 @@ npt_context_wait_ring_seqno(struct npt_context *ctx,
+                          memory_order_release);
+    ctx->wait_ring.seqno = ring_seqno;
+    while (!ctx->cs_fatal_error && ok &&
+-          !npt_seqno_ge(npt_ring_load_head(ring), ring_seqno)) {
++          !npt_seqno_ge(npt_ring_load_done(ring), ring_seqno)) {
+       ok = cnd_wait(&ctx->wait_ring.cond, &ctx->wait_ring.mutex) ==
+            thrd_success;
+    }
+diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
+index 1df0079c..bab8531e 100644
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -94,6 +94,12 @@ struct npt_lazy_list {
+    void *identity;      /* its IUnknown */
+    void *allocator;     /* the pending Reset's arguments, refs held */
+    void *initial_state;
++   /* Created by a CreateCommandList run ahead of its ring's executor
++    * (npt_ring_exec.c) at ring position ahead_pos: until the ring's done
++    * position passes it, the commands before it in the ring have not all
++    * run, and ExecuteCommandLists leaves the list alone. */
++   struct npt_ring *ahead_ring;
++   uint32_t ahead_pos;
+ };
+ 
+ struct npt_context {
+@@ -479,6 +485,18 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id);
+ void
+ npt_context_unregister_object(struct npt_context *ctx, uint64_t id);
+ 
++/* -1 if `id` names no object; otherwise 1 if `pred` holds for `id` or
++ * any id of the same COM identity, else 0.  `pred` runs under the
++ * object mutex. */
++int
++npt_context_any_identity_id(struct npt_context *ctx, uint64_t id,
++                            bool (*pred)(void *data, uint64_t id), void *data);
++
++/* Whether `id` names an object in the table (possibly one still being
++ * created). */
++bool
++npt_context_has_object(struct npt_context *ctx, uint64_t id);
++
+ /* A Create the ring thread hands to a worker.  The job owns copies of
+  * everything its arguments point at; `run` makes the object (NULL on
+  * failure) and `destroy` frees the job, run or not. */
+@@ -536,6 +554,21 @@ npt_lazy_list_before_command(struct npt_context *ctx, uint32_t cmd_type,
+                              uint64_t object_id);
+ void
+ npt_lazy_list_before_release(struct npt_context *ctx, uint64_t guest_id);
++
++/* Whether a CreateCommandList of `type` on `allocator_id` would take the
++ * lazy path, so it can run ahead of the executor (npt_ring_exec.c). */
++bool
++npt_lazy_list_can_park(struct npt_context *ctx, uint32_t type,
++                       uint64_t allocator_id);
++
++/* The calling decode thread runs a command at ring position `pos` ahead
++ * of `ring`'s executor; NULL ends that. */
++void
++npt_lazy_list_set_ahead(struct npt_ring *ring, uint32_t pos);
++
++/* `ring` is going away: its lists no longer wait on its done position. */
++void
++npt_lazy_list_forget_ring(struct npt_context *ctx, struct npt_ring *ring);
+ void
+ npt_lazy_list_fini(struct npt_context *ctx);
+ 
+diff --git a/src/neptune/npt_lazy_list.c b/src/neptune/npt_lazy_list.c
+index 76dd498c..8a596540 100644
+--- a/src/neptune/npt_lazy_list.c
++++ b/src/neptune/npt_lazy_list.c
+@@ -34,6 +34,8 @@
+ #include "npt_common.h"
+ #include "npt_context.h"
+ #include "npt_overrides.h"
++#include "npt_ring.h"
++#include "npt_ring_exec.h"
+ 
+ #include "neptune-protocol/npt_protocol_defs.h"
+ #include "neptune-protocol/npt_protocol_host_id3d12device.h"
+@@ -60,6 +62,52 @@ npt_lazy_lists_enabled(void)
+    return enabled;
+ }
+ 
++/* Set by a decode thread around a CreateCommandList it runs ahead of its
++ * ring's executor (npt_ring_exec.c): the ring and the command's position. */
++static _Thread_local struct npt_ring *npt_lazy_ahead_ring;
++static _Thread_local uint32_t npt_lazy_ahead_pos;
++
++void
++npt_lazy_list_set_ahead(struct npt_ring *ring, uint32_t pos)
++{
++   npt_lazy_ahead_ring = ring;
++   npt_lazy_ahead_pos = pos;
++}
++
++/* A CreateCommandList run ahead that cannot park its list is about to
++ * Reset it onto the application's allocator, which a list the executor has
++ * yet to Close may still be recording on: let the executor catch up first,
++ * so the Reset lands in ring order. */
++static void
++npt_lazy_ahead_sync(void)
++{
++   if (npt_lazy_ahead_ring && npt_lazy_ahead_ring->exec)
++      npt_ring_exec_drain(npt_lazy_ahead_ring->exec);
++}
++
++bool
++npt_lazy_list_can_park(struct npt_context *ctx, uint32_t type,
++                       uint64_t allocator_id)
++{
++   /* Slack for lists other rings park meanwhile; a CreateCommandList that
++    * finds the table full anyway drains the executor (npt_lazy_ahead_sync). */
++   return npt_lazy_lists_enabled() && allocator_id &&
++          type != D3D12_COMMAND_LIST_TYPE_BUNDLE &&
++          atomic_load_explicit(&ctx->lazy_list_count, memory_order_relaxed) +
++             8 < NPT_LAZY_LIST_MAX;
++}
++
++void
++npt_lazy_list_forget_ring(struct npt_context *ctx, struct npt_ring *ring)
++{
++   mtx_lock(&ctx->object_mutex);
++   for (uint32_t i = 0; i < NPT_LAZY_LIST_MAX; i++) {
++      if (ctx->lazy_lists[i].ahead_ring == ring)
++         ctx->lazy_lists[i].ahead_ring = NULL;
++   }
++   mtx_unlock(&ctx->object_mutex);
++}
++
+ static void *
+ npt_lazy_identity_of(void *obj)
+ {
+@@ -121,6 +169,7 @@ static HRESULT
+ npt_lazy_create_original(struct npt_command_ID3D12Device_CreateCommandList *args,
+                          PFN_ID3D12Device_CreateCommandList original)
+ {
++   npt_lazy_ahead_sync();
+    return original(args->_self, args->nodeMask, args->type,
+                    args->pCommandAllocator, args->pInitialState, args->riid,
+                    args->ppCommandList);
+@@ -167,6 +216,8 @@ npt_override_ID3D12Device_CreateCommandList(
+       .identity = npt_lazy_identity_of(list),
+       .allocator = args->pCommandAllocator,
+       .initial_state = args->pInitialState,
++      .ahead_ring = npt_lazy_ahead_ring,
++      .ahead_pos = npt_lazy_ahead_pos,
+    };
+    npt_com_add_ref(e.allocator);
+    if (e.initial_state)
+@@ -187,6 +238,7 @@ npt_override_ID3D12Device_CreateCommandList(
+ 
+    if (!parked) {
+       /* Table full: Reset now, as CreateCommandList would have. */
++      npt_lazy_ahead_sync();
+       PFN_ID3D12GraphicsCommandList_Reset reset =
+          NPT_COM_VTBL_FUNC(PFN_ID3D12GraphicsCommandList_Reset,
+                            npt_com_vtable(gfx),
+@@ -260,9 +312,14 @@ npt_lazy_list_before_command(struct npt_context *ctx, uint32_t cmd_type,
+          bool lazy = false;
+          mtx_lock(&ctx->object_mutex);
+          for (uint32_t i = 0; i < NPT_LAZY_LIST_MAX && !lazy; i++) {
+-            if (ctx->lazy_lists[i].list)
+-               lazy = npt_lazy_take_locked(ctx, ctx->lazy_lists[i].list,
+-                                           NULL, &e);
++            const struct npt_lazy_list *l = &ctx->lazy_lists[i];
++            /* A list created ahead of its ring's executor is not in any
++             * ExecuteCommandLists the ring has reached yet. */
++            if (l->list && l->ahead_ring &&
++                !npt_seqno_ge(npt_ring_load_done(l->ahead_ring), l->ahead_pos))
++               continue;
++            if (l->list)
++               lazy = npt_lazy_take_locked(ctx, l->list, NULL, &e);
+          }
+          mtx_unlock(&ctx->object_mutex);
+          if (!lazy)
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index 6b776c22..d67218e4 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -30,6 +30,7 @@
+ #include "npt_library.h"   /* struct npt_d3d_library (workaround_flags) */
+ #include "npt_profile.h"
+ #include "npt_dispatch.h"
++#include "npt_ring_exec.h"
+ #include "neptune-protocol/npt_protocol_host_dispatch.h"
+ 
+ /* Idle park bounds (npt_ring.h park_ns).  The guest rings a doorbell for
+@@ -70,6 +71,28 @@ npt_ring_current(void)
+    return npt_ring_thread_current;
+ }
+ 
++void
++npt_ring_set_current(struct npt_ring *ring)
++{
++   npt_ring_thread_current = ring;
++}
++
++void
++npt_ring_on_done(struct npt_ring *ring, uint32_t pos)
++{
++   atomic_store_explicit(&ring->done, pos, memory_order_release);
++   /* Dekker pairing with npt_ring_wait_peer_seqno, as for the head in
++    * npt_ring_submit_cmd. */
++   atomic_thread_fence(memory_order_seq_cst);
++   if (unlikely(atomic_load_explicit(&ring->peer_waiters, memory_order_acquire)) &&
++       npt_seqno_ge(pos, atomic_load_explicit(&ring->peer_wake_at,
++                                              memory_order_relaxed)))
++      npt_ring_wake(ring);
++   if (unlikely(atomic_load_explicit(&ring->watch_pending, memory_order_relaxed)))
++      npt_ring_settle_watches(ring, pos);
++   npt_context_on_ring_seqno_update(ring->context, ring->id, pos);
++}
++
+ static inline void *
+ get_resource_pointer(const struct npt_resource *res, size_t offset)
+ {
+@@ -246,6 +269,9 @@ npt_ring_destroy(struct npt_ring *ring)
+    list_del(&ring->head);
+ 
+    assert(!ring->started);
++   if (ring->exec)
++      npt_lazy_list_forget_ring(ring->context, ring);
++   npt_ring_exec_destroy(ring->exec);
+    npt_profile_unregister_ring(ring);
+    npt_cs_decoder_fini(&ring->decoder);
+    npt_cs_encoder_fini(&ring->encoder);
+@@ -363,6 +389,98 @@ npt_ring_relax_hot(const struct npt_ring *ring, uint64_t work_end)
+    return true;
+ }
+ 
++/* npt_ring_submit_cmd with an executor (npt_ring_exec.c): reply-less
++ * commands are copied to it and the head passes them at once; the few
++ * that may run ahead run here at once; anything else runs here once the
++ * executor has caught up. */
++static bool
++npt_ring_submit_cmd_exec(struct npt_ring *ring,
++                         const uint8_t *buffer,
++                         size_t size,
++                         uint32_t ring_head)
++{
++   struct npt_cs_decoder *dec = &ring->decoder;
++   struct npt_ring_exec *exec = ring->exec;
++
++   npt_cs_decoder_set_buffer_stream(dec, buffer, size);
++   npt_profile_record_read(&ring->profile, (uint32_t)size);
++
++   uint32_t published = ring_head;
++   while (npt_cs_decoder_has_command(dec)) {
++      const uint8_t *start = dec->cur;
++      struct npt_command_header peek;
++      npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
++      if (npt_cs_decoder_get_fatal(dec)) {
++         npt_cs_decoder_reset(dec);
++         return false;
++      }
++      const size_t left = (size_t)(dec->end - start);
++      if (peek.cmd_size < sizeof(peek) || peek.cmd_size > left) {
++         npt_log("ring_submit_cmd: cmd_size %u out of range for cmd_type=0x%08x",
++                 peek.cmd_size, peek.cmd_type);
++         npt_cs_decoder_set_fatal(dec);
++         npt_cs_decoder_reset(dec);
++         return false;
++      }
++      const bool wants_reply = peek.cmd_flags & NPT_CMD_FLAG_REPLY;
++
++      enum npt_ring_exec_class cls = npt_ring_exec_classify(&peek);
++      if (cls == NPT_RING_EXEC_AHEAD && !npt_ring_exec_ahead_ok(ring, start))
++         cls = NPT_RING_EXEC_SYNC;
++      else if (cls == NPT_RING_EXEC_DEFER && !npt_ring_exec_fits(exec, peek.cmd_size))
++         cls = NPT_RING_EXEC_SYNC;
++
++      if (cls == NPT_RING_EXEC_DEFER) {
++         dec->cur = start + peek.cmd_size;
++         if (!npt_ring_exec_push(exec, start, peek.cmd_size,
++                                 ring_head + (uint32_t)(dec->cur - buffer))) {
++            npt_cs_decoder_reset(dec);
++            return false;
++         }
++      } else {
++         if (cls == NPT_RING_EXEC_SYNC) {
++            npt_ring_exec_note_sync(exec, peek.cmd_type);
++            npt_ring_exec_drain(exec);
++         }
++         const uint32_t ahead_pos = ring_head + (uint32_t)(start - buffer);
++         if (cls == NPT_RING_EXEC_AHEAD)
++            npt_lazy_list_set_ahead(ring, ahead_pos);
++         const bool ok = npt_context_dispatch_one_command(ring->context, &ring->dispatch,
++                                                          dec, &ring->encoder);
++         if (cls == NPT_RING_EXEC_AHEAD)
++            npt_lazy_list_set_ahead(NULL, 0);
++         if (!ok) {
++            npt_log("ring_submit_cmd: dispatch failed");
++            npt_cs_decoder_reset(dec);
++            return false;
++         }
++         const uint32_t end = ring_head + (uint32_t)(dec->cur - buffer);
++         /* Done moves in ring order: past this command now only if
++          * nothing before it is still queued. */
++         if (npt_ring_exec_idle(exec))
++            npt_ring_on_done(ring, end);
++         else if (!npt_ring_exec_push(exec, NULL, 0, end)) {
++            npt_cs_decoder_reset(dec);
++            return false;
++         }
++      }
++
++      const uint32_t cur_ring_head = ring_head + (uint32_t)(dec->cur - buffer);
++      /* Waiters on what has run read the done position, so only the
++       * guest's reply waits and its ring space need the head. */
++      if (wants_reply || !npt_cs_decoder_has_command(dec) ||
++          cur_ring_head - published >= ring->publish_bytes) {
++         npt_ring_store_head(ring, cur_ring_head);
++         published = cur_ring_head;
++      }
++
++      npt_feedback_poll(ring->context, &ring->feedback_poll_skip);
++   }
++
++   npt_cs_decoder_reset(dec);
++   return true;
++}
++
+ static bool
+ npt_ring_submit_cmd(struct npt_ring *ring,
+                     const uint8_t *buffer,
+@@ -374,6 +492,8 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+       npt_log("ring_submit_cmd: early bail due to fatal decoder state");
+       return false;
+    }
++   if (ring->exec)
++      return npt_ring_submit_cmd_exec(ring, buffer, size, ring_head);
+ 
+    npt_cs_decoder_set_buffer_stream(dec, buffer, size);
+    const bool prof_enabled = npt_profile_enabled();
+@@ -683,6 +803,11 @@ npt_ring_thread(void *arg)
+       }
+    }
+ 
++   /* Whoever stops the ring (DESTROY_RING, teardown) counts on every
++    * command it read having run. */
++   if (ring->exec)
++      npt_ring_exec_drain(ring->exec);
++
+    if (ret < 0) {
+       npt_ring_set_status_bits(ring, NPT_RING_STATUS_FATAL_BIT);
+       npt_context_on_ring_fatal(ring->context);
+@@ -697,6 +822,12 @@ npt_ring_start(struct npt_ring *ring)
+    int ret;
+ 
+    assert(!ring->started);
++   if (npt_ring_exec_enabled() && !ring->exec) {
++      ring->exec = npt_ring_exec_create(ring);
++      if (!ring->exec)
++         npt_log("ring %" PRIu64 ": no executor, the decode loop runs everything",
++                 ring->id);
++   }
+    ring->started = true;
+    ret = thrd_create(&ring->thread, npt_ring_thread, ring);
+    if (ret != thrd_success)
+@@ -789,7 +920,7 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+     * pairs the same way (publish head, then read the count). */
+    atomic_fetch_add_explicit(&target->peer_waiters, 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+-   while (!npt_seqno_ge(npt_ring_load_head(target), seqno) &&
++   while (!npt_seqno_ge(npt_ring_load_done(target), seqno) &&
+           target->started && self->started && !ctx->cs_fatal_error) {
+       npt_ring_cond_wait_ns(target, 10ull * 1000 * 1000);
+       const uint64_t now = npt_ring_now();
+@@ -797,7 +928,7 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+          npt_log("wait_peer: ring %" PRIu64 " has waited %" PRIu64
+                  " ms for ring %" PRIu64 " to reach %u (head=%u tail=%u)",
+                  self->id, (now - t0) / 1000000, target->id, seqno,
+-                 npt_ring_load_head(target), npt_ring_load_tail(target));
++                 npt_ring_load_done(target), npt_ring_load_tail(target));
+          next_report = now + report_ns;
+       }
+    }
+diff --git a/src/neptune/npt_ring.h b/src/neptune/npt_ring.h
+index a570eb5b..02ab61c3 100644
+--- a/src/neptune/npt_ring.h
++++ b/src/neptune/npt_ring.h
+@@ -141,6 +141,15 @@ struct npt_ring {
+    mtx_t watch_mutex;
+    struct list_head watch;
+    atomic_bool watch_pending;
++
++   /* NPT_RING_EXECUTOR: the thread that runs this ring's reply-less
++    * commands behind the decode loop (npt_ring_exec.c), set before the
++    * ring thread starts and freed after it is joined; NULL: the decode
++    * loop runs every command itself. */
++   struct npt_ring_exec *exec;
++   /* With an executor, the ring position everything before which has run
++    * (npt_ring_on_done); the head only says what has been read. */
++   atomic_uint done;
+ };
+ 
+ /* One ring's share of a deferred release: settled once the ring's head
+@@ -236,6 +245,28 @@ npt_ring_load_tail(const struct npt_ring *ring)
+    return atomic_load_explicit(ring->control.tail, memory_order_acquire);
+ }
+ 
++/* The ring position everything before which has run: what a peer
++ * ring's WAIT_PEER, a deferred release's watch and WAIT_RING_SEQNO wait
++ * for.  Without an executor the decode loop runs each command before it
++ * publishes the head past it, so that is the head. */
++static inline uint32_t
++npt_ring_load_done(const struct npt_ring *ring)
++{
++   if (ring->exec)
++      return atomic_load_explicit(&ring->done, memory_order_acquire);
++   return npt_ring_load_head(ring);
++}
++
++/* With an executor: everything before `pos` has run.  Moves the done
++ * position and wakes what waits on it.  Called in ring order, by the
++ * executor or by the decode thread when the executor is idle. */
++void
++npt_ring_on_done(struct npt_ring *ring, uint32_t pos);
++
++/* Mark the calling thread as working for `ring` (see npt_ring_current). */
++void
++npt_ring_set_current(struct npt_ring *ring);
++
+ /* The ring whose thread is decoding `dispatch` (a copy of the context
+  * dispatch rebound to that ring's CS pair). */
+ static inline struct npt_ring *
+diff --git a/src/neptune/npt_ring_exec.c b/src/neptune/npt_ring_exec.c
+new file mode 100644
+index 00000000..ecddb35e
+--- /dev/null
++++ b/src/neptune/npt_ring_exec.c
+@@ -0,0 +1,737 @@
++/*
++ * Copyright 2026 lyon-vgpu
++ * SPDX-License-Identifier: MIT
++ *
++ * A ring's executor: runs the ring's reply-less commands behind its decode.
++ *
++ * A guest call that needs a reply waits in the UMD for the ring head to
++ * pass it: 256 SwitchToThread calls (about 45 us), then 1 ms sleeps.  The
++ * head passes a command only once everything before it has run, so a reply
++ * queued behind a frame's recording waits for that recording.  A D3D12
++ * program that creates its command lists as it records (AMD's Cauldron
++ * samples create one per render module per frame) sends a QueryInterface
++ * for each new list right after the previous list's recording, and the
++ * host takes about as long over that recording as the guest took to write
++ * it: the reply comes 45-800 us later, past the spin, and the guest sleeps
++ * a millisecond, one to two times a frame.
++ *
++ * With NPT_RING_EXECUTOR=1 the decode thread copies every command that
++ * wants no reply (of the D3D12 interfaces, and COM_RELEASE) to this
++ * executor, which runs them in ring order on a thread of its own, and lets
++ * the head pass them at once.  It runs three commands itself, at once:
++ * SET_REPLY_STREAM, COM_QUERY_INTERFACE and ID3D12Device::CreateCommandList
++ * (which creates the list closed, its Reset deferred to first use, see
++ * npt_lazy_list.c), so a new list's QueryInterface is answered without
++ * waiting for the recording queued before it.  Anything else -- other
++ * replies, transport commands that read guest shared memory or touch
++ * rings, DXGI, D3D11 and ID3D12Resource -- runs on the decode thread once
++ * the executor has run everything before it, as without one.
++ *
++ * The head no longer says what has run, so what waits on that -- a peer
++ * ring's WAIT_PEER, a deferred COM_RELEASE's watch, the context's
++ * WAIT_RING_SEQNO -- reads the ring's done position instead
++ * (npt_ring_load_done), which moves as commands finish, in ring order.
++ *
++ * The queue is a byte ring of whole commands, each behind an entry header;
++ * one producer (the decode thread), one consumer (this thread).
++ */
++
++#include "npt_ring_exec.h"
++
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "util/hash_table.h"
++#include "util/u_thread.h"
++
++#include "npt_context.h"
++#include "npt_cs.h"
++#include "npt_profile.h"
++#include "npt_ring.h"
++#include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_transport.h"
++#include "neptune-protocol/npt_protocol_host_id3d12device.h"
++
++struct npt_ring_exec_entry {
++   /* Bytes from this entry to the next, header included; a multiple of
++    * the header's size, so a pad entry always fits before the end. */
++   uint32_t size;
++   /* Ring position after the command. */
++   uint32_t end;
++   /* Command bytes after the header; 0 for a marker or padding. */
++   uint32_t cmd_size;
++   /* 1: a COM_RELEASE (counted in releases_queued). */
++   uint32_t pad;
++};
++
++#define NPT_RING_EXEC_PAD_END UINT32_MAX
++
++/* Why a command that may run ahead did not (NPT_RING_EXEC_STATS). */
++enum npt_ring_exec_why {
++   NPT_EXEC_AHEAD_OK,
++   NPT_EXEC_QI_SHORT,
++   NPT_EXEC_QI_RELEASES,
++   NPT_EXEC_QI_ID_TAKEN,
++   NPT_EXEC_QI_NO_SOURCE,
++   NPT_EXEC_CCL_MALFORMED,
++   NPT_EXEC_CCL_ID_TAKEN,
++   NPT_EXEC_CCL_NO_DEVICE,
++   NPT_EXEC_CCL_NO_ALLOCATOR,
++   NPT_EXEC_CCL_NO_PSO,
++   NPT_EXEC_CCL_NO_PARK,
++   NPT_EXEC_WHY_COUNT,
++};
++
++static const char *const npt_ring_exec_why_name[NPT_EXEC_WHY_COUNT] = {
++   "ok", "qi-short", "qi-releases", "qi-id-taken", "qi-no-source",
++   "ccl-malformed", "ccl-id-taken", "ccl-no-device", "ccl-no-allocator",
++   "ccl-no-pso", "ccl-no-park",
++};
++
++#define NPT_EXEC_SYNC_TYPES 16
++
++/* Decode-thread counters, logged once a second with NPT_RING_EXEC_STATS=1. */
++struct npt_ring_exec_stats {
++   uint64_t start_ns;
++   uint32_t deferred, markers, qi_ok, ccl_ok;
++   uint32_t why[NPT_EXEC_WHY_COUNT];
++   uint32_t drains, drain_waits;
++   uint64_t drain_ns, drain_max_ns;
++   uint32_t sync_type[NPT_EXEC_SYNC_TYPES];
++   uint32_t sync_count[NPT_EXEC_SYNC_TYPES];
++   uint32_t sync_other;
++};
++
++struct npt_ring_exec {
++   struct npt_ring *ring;
++   struct npt_context *ctx;
++
++   uint8_t *buf;
++   uint32_t size;
++   uint32_t mask;
++
++   /* Producer position, consumer position (advanced once an entry has
++    * run): byte counters, wrapping through mask. */
++   atomic_uint wpos;
++   atomic_uint rpos;
++
++   mtx_t mutex;
++   cnd_t cond;
++   /* The executor sleeps on cond; the producer waits on it for room or
++    * for a drain.  Each side announces its sleep and re-tests after a
++    * full fence, and the other side reads the flag after its own fence. */
++   atomic_bool consumer_sleeping;
++   atomic_bool producer_waiting;
++   atomic_bool stop;
++   /* COM_RELEASEs queued and not yet run, and how many for each id
++    * (guarded by release_mutex): a QueryInterface may not run ahead of
++    * one for an id of its source's identity, since its canonical answer
++    * could name an id that release is about to drop. */
++   atomic_uint releases_queued;
++   mtx_t release_mutex;
++   struct hash_table_u64 *release_ids;
++
++   thrd_t thread;
++   bool started;
++
++   struct npt_cs_decoder decoder;
++   /* Never given a reply stream: a reply from here is a bug, and the
++    * encoder turns it into a fatal rather than a race with the decode
++    * thread's replies. */
++   struct npt_cs_encoder encoder;
++   struct npt_dispatch_context dispatch;
++
++   bool stats_on;
++   struct npt_ring_exec_stats stats;
++};
++
++static void
++npt_ring_exec_stats_maybe_log(struct npt_ring_exec *exec)
++{
++   struct npt_ring_exec_stats *s = &exec->stats;
++   const uint64_t now = npt_profile_now_ns();
++   if (!s->start_ns) {
++      s->start_ns = now;
++      return;
++   }
++   if (now - s->start_ns < 1000ull * 1000 * 1000)
++      return;
++   char why[512];
++   int n = 0;
++   for (int i = 1; i < NPT_EXEC_WHY_COUNT && n < (int)sizeof(why) - 32; i++) {
++      if (s->why[i])
++         n += snprintf(why + n, sizeof(why) - n, " %s=%u",
++                       npt_ring_exec_why_name[i], s->why[i]);
++   }
++   why[n] = 0;
++   char sync[512];
++   n = 0;
++   for (int i = 0; i < NPT_EXEC_SYNC_TYPES && n < (int)sizeof(sync) - 32; i++) {
++      if (s->sync_count[i])
++         n += snprintf(sync + n, sizeof(sync) - n, " %08x=%u", s->sync_type[i],
++                       s->sync_count[i]);
++   }
++   sync[n] = 0;
++   npt_log("EXEC-STATS ring %" PRIu64 ": deferred=%u markers=%u qi-ahead=%u "
++           "ccl-ahead=%u refused:%s | drains=%u waited=%u total=%" PRIu64
++           "us max=%" PRIu64 "us | sync:%s other=%u",
++           exec->ring->id, s->deferred, s->markers, s->qi_ok, s->ccl_ok, why,
++           s->drains, s->drain_waits, s->drain_ns / 1000, s->drain_max_ns / 1000,
++           sync, s->sync_other);
++   memset(s, 0, sizeof(*s));
++   s->start_ns = now;
++}
++
++void
++npt_ring_exec_note_sync(struct npt_ring_exec *exec, uint32_t cmd_type)
++{
++   if (!exec->stats_on)
++      return;
++   struct npt_ring_exec_stats *s = &exec->stats;
++   for (int i = 0; i < NPT_EXEC_SYNC_TYPES; i++) {
++      if (s->sync_count[i] && s->sync_type[i] == cmd_type) {
++         s->sync_count[i]++;
++         return;
++      }
++      if (!s->sync_count[i]) {
++         s->sync_type[i] = cmd_type;
++         s->sync_count[i] = 1;
++         return;
++      }
++   }
++   s->sync_other++;
++}
++
++bool
++npt_ring_exec_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *v = getenv("NPT_RING_EXECUTOR");
++      enabled = v && v[0] == '1';
++   }
++   return enabled;
++}
++
++/* The interfaces whose reply-less methods are deferred: D3D12 objects
++ * whose methods take everything they read in the command itself.
++ * ID3D12Resource is left out (Map, Unmap, Write/ReadFromSubresource deal
++ * in memory the guest shares). */
++static bool
++npt_ring_exec_iface_deferrable(uint16_t iface)
++{
++   switch (iface) {
++   case NPT_IFACE_ID_ID3D12CommandAllocator:
++   case NPT_IFACE_ID_ID3D12CommandList:
++   case NPT_IFACE_ID_ID3D12CommandQueue:
++   case NPT_IFACE_ID_ID3D12CommandSignature:
++   case NPT_IFACE_ID_ID3D12DescriptorHeap:
++   case NPT_IFACE_ID_ID3D12Device:
++   case NPT_IFACE_ID_ID3D12Device1:
++   case NPT_IFACE_ID_ID3D12Device2:
++   case NPT_IFACE_ID_ID3D12Device3:
++   case NPT_IFACE_ID_ID3D12Device4:
++   case NPT_IFACE_ID_ID3D12Device5:
++   case NPT_IFACE_ID_ID3D12Device6:
++   case NPT_IFACE_ID_ID3D12Device7:
++   case NPT_IFACE_ID_ID3D12Device8:
++   case NPT_IFACE_ID_ID3D12Device9:
++   case NPT_IFACE_ID_ID3D12Device10:
++   case NPT_IFACE_ID_ID3D12Device11:
++   case NPT_IFACE_ID_ID3D12Device12:
++   case NPT_IFACE_ID_ID3D12Device13:
++   case NPT_IFACE_ID_ID3D12Device14:
++   case NPT_IFACE_ID_ID3D12DeviceChild:
++   case NPT_IFACE_ID_ID3D12Fence:
++   case NPT_IFACE_ID_ID3D12Fence1:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList1:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList2:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList3:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList4:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList5:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList6:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList7:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList8:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList9:
++   case NPT_IFACE_ID_ID3D12GraphicsCommandList10:
++   case NPT_IFACE_ID_ID3D12Heap:
++   case NPT_IFACE_ID_ID3D12Heap1:
++   case NPT_IFACE_ID_ID3D12Object:
++   case NPT_IFACE_ID_ID3D12Pageable:
++   case NPT_IFACE_ID_ID3D12PipelineState:
++   case NPT_IFACE_ID_ID3D12QueryHeap:
++   case NPT_IFACE_ID_ID3D12RootSignature:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static const uint32_t npt_ring_exec_release_cmd =
++   NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM, NPT_TRANSPORT_COM_RELEASE);
++static const uint32_t npt_ring_exec_qi_cmd =
++   NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM,
++                          NPT_TRANSPORT_COM_QUERY_INTERFACE);
++static const uint32_t npt_ring_exec_reply_stream_cmd =
++   NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_CORE,
++                          NPT_TRANSPORT_CORE_SET_REPLY_STREAM);
++static const uint32_t npt_ring_exec_create_list_cmd =
++   NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D12Device,
++                NPT_METHOD_ID3D12Device_CreateCommandList);
++
++enum npt_ring_exec_class
++npt_ring_exec_classify(const struct npt_command_header *hdr)
++{
++   const uint32_t type = hdr->cmd_type;
++   if (type == npt_ring_exec_reply_stream_cmd || type == npt_ring_exec_qi_cmd ||
++       type == npt_ring_exec_create_list_cmd)
++      return NPT_RING_EXEC_AHEAD;
++   if (hdr->cmd_flags & NPT_CMD_FLAG_REPLY)
++      return NPT_RING_EXEC_SYNC;
++   if (type == npt_ring_exec_release_cmd)
++      return NPT_RING_EXEC_DEFER;
++   if ((type >> 24) == 255 &&
++       npt_ring_exec_iface_deferrable((uint16_t)((type >> 8) & 0xFFFFu)))
++      return NPT_RING_EXEC_DEFER;
++   return NPT_RING_EXEC_SYNC;
++}
++
++static bool
++npt_ring_exec_release_queued(void *data, uint64_t id)
++{
++   struct npt_ring_exec *exec = data;
++   return id && _mesa_hash_table_u64_search(exec->release_ids, id) != NULL;
++}
++
++static void
++npt_ring_exec_note_release(struct npt_ring_exec *exec, uint64_t id, int delta)
++{
++   if (!id)
++      return;
++   mtx_lock(&exec->release_mutex);
++   const uintptr_t n =
++      (uintptr_t)_mesa_hash_table_u64_search(exec->release_ids, id) + (uintptr_t)delta;
++   if (n)
++      _mesa_hash_table_u64_insert(exec->release_ids, id, (void *)n);
++   else
++      _mesa_hash_table_u64_remove(exec->release_ids, id);
++   mtx_unlock(&exec->release_mutex);
++}
++
++static enum npt_ring_exec_why
++npt_ring_exec_ahead_check(struct npt_ring *ring, const uint8_t *cmd)
++{
++   struct npt_command_header hdr;
++   memcpy(&hdr, cmd, sizeof(hdr));
++   struct npt_context *ctx = ring->context;
++
++   if (hdr.cmd_type == npt_ring_exec_reply_stream_cmd)
++      return NPT_EXEC_AHEAD_OK;
++
++   /* A new id the guest already uses for an object a queued COM_RELEASE
++    * has yet to drop would make this a second registration of the old
++    * one; let the executor catch up first. */
++   /* QueryInterface answers with the id the object already has, if any:
++    * it may not run ahead of a queued COM_RELEASE, which might drop that
++    * id, nor of the command that creates its source. */
++   if (hdr.cmd_type == npt_ring_exec_qi_cmd) {
++      if (hdr.cmd_size < sizeof(struct npt_cmd_com_query_interface))
++         return NPT_EXEC_QI_SHORT;
++      uint64_t guest_id;
++      memcpy(&guest_id, cmd + offsetof(struct npt_cmd_com_query_interface, guest_id),
++             sizeof(guest_id));
++      if (npt_context_has_object(ctx, guest_id))
++         return NPT_EXEC_QI_ID_TAKEN;
++      struct npt_ring_exec *exec = ring->exec;
++      if (!atomic_load_explicit(&exec->releases_queued, memory_order_acquire))
++         return npt_context_has_object(ctx, hdr.object_id) ? NPT_EXEC_AHEAD_OK
++                                                           : NPT_EXEC_QI_NO_SOURCE;
++      /* Only this thread queues releases, so none can join the set while
++       * the QueryInterface runs; the executor only takes them out.  An id
++       * a queued command is yet to add to the identity is no hazard: the
++       * answer names one that exists, as it could have with that command
++       * on another ring. */
++      mtx_lock(&exec->release_mutex);
++      const int r = npt_context_any_identity_id(ctx, hdr.object_id,
++                                                npt_ring_exec_release_queued, exec);
++      mtx_unlock(&exec->release_mutex);
++      if (r < 0)
++         return NPT_EXEC_QI_NO_SOURCE;
++      return r ? NPT_EXEC_QI_RELEASES : NPT_EXEC_AHEAD_OK;
++   }
++
++   if (hdr.cmd_type == npt_ring_exec_create_list_cmd) {
++      /* Decode the arguments without running anything: the ring's decoder
++       * is between commands, so its state is saved and put back. */
++      struct npt_cs_decoder *dec = &ring->decoder;
++      struct npt_command_ID3D12Device_CreateCommandList args;
++      memset(&args, 0, sizeof(args));
++      npt_cs_decoder_save_state(dec);
++      const uint8_t *cur = dec->cur;
++      const uint8_t *end = dec->end;
++      dec->cur = cmd + sizeof(hdr);
++      dec->end = cmd + hdr.cmd_size;
++      const bool was_fatal = npt_cs_decoder_get_fatal(dec);
++      npt_decode_ID3D12Device_CreateCommandList_args_temp(dec, &args);
++      const bool bad = !was_fatal && npt_cs_decoder_get_fatal(dec);
++      dec->cur = cur;
++      dec->end = end;
++      npt_cs_decoder_restore_state(dec);
++      /* A malformed command has made the context fatal, as its dispatch
++       * would have. */
++      if (bad || was_fatal)
++         return NPT_EXEC_CCL_MALFORMED;
++      /* Everything it names exists already, not still in the queue. */
++      const uint64_t pso = (uint64_t)(uintptr_t)args.pInitialState;
++      const uint64_t alloc = (uint64_t)(uintptr_t)args.pCommandAllocator;
++      if (!args._guest_id_ppCommandList ||
++          npt_context_has_object(ctx, args._guest_id_ppCommandList))
++         return NPT_EXEC_CCL_ID_TAKEN;
++      if (!npt_context_has_object(ctx, hdr.object_id))
++         return NPT_EXEC_CCL_NO_DEVICE;
++      if (!npt_context_has_object(ctx, alloc))
++         return NPT_EXEC_CCL_NO_ALLOCATOR;
++      if (pso && !npt_context_has_object(ctx, pso))
++         return NPT_EXEC_CCL_NO_PSO;
++      if (!npt_lazy_list_can_park(ctx, args.type, alloc))
++         return NPT_EXEC_CCL_NO_PARK;
++      return NPT_EXEC_AHEAD_OK;
++   }
++
++   return NPT_EXEC_QI_SHORT;
++}
++
++bool
++npt_ring_exec_ahead_ok(struct npt_ring *ring, const uint8_t *cmd)
++{
++   const enum npt_ring_exec_why why = npt_ring_exec_ahead_check(ring, cmd);
++   struct npt_ring_exec *exec = ring->exec;
++   if (exec->stats_on) {
++      if (why == NPT_EXEC_AHEAD_OK) {
++         struct npt_command_header hdr;
++         memcpy(&hdr, cmd, sizeof(hdr));
++         if (hdr.cmd_type == npt_ring_exec_qi_cmd)
++            exec->stats.qi_ok++;
++         else if (hdr.cmd_type == npt_ring_exec_create_list_cmd)
++            exec->stats.ccl_ok++;
++      } else {
++         exec->stats.why[why]++;
++      }
++   }
++   return why == NPT_EXEC_AHEAD_OK;
++}
++
++static inline struct npt_ring_exec_entry *
++npt_ring_exec_entry_at(struct npt_ring_exec *exec, uint32_t pos)
++{
++   return (struct npt_ring_exec_entry *)(exec->buf + (pos & exec->mask));
++}
++
++static void
++npt_ring_exec_wake_consumer(struct npt_ring_exec *exec)
++{
++   atomic_thread_fence(memory_order_seq_cst);
++   if (atomic_load_explicit(&exec->consumer_sleeping, memory_order_relaxed)) {
++      mtx_lock(&exec->mutex);
++      cnd_broadcast(&exec->cond);
++      mtx_unlock(&exec->mutex);
++   }
++}
++
++static void
++npt_ring_exec_wake_producer(struct npt_ring_exec *exec)
++{
++   atomic_thread_fence(memory_order_seq_cst);
++   if (atomic_load_explicit(&exec->producer_waiting, memory_order_relaxed)) {
++      mtx_lock(&exec->mutex);
++      cnd_broadcast(&exec->cond);
++      mtx_unlock(&exec->mutex);
++   }
++}
++
++/* Producer: block until `pred` holds, spinning briefly first.  With
++ * `until_fatal`, also give up once the context is fatal. */
++static void
++npt_ring_exec_producer_wait(struct npt_ring_exec *exec,
++                            bool (*pred)(const struct npt_ring_exec *, uint32_t),
++                            uint32_t arg, bool until_fatal)
++{
++   for (uint32_t i = 0; i < 64; i++) {
++      if (pred(exec, arg))
++         return;
++      thrd_yield();
++   }
++   mtx_lock(&exec->mutex);
++   atomic_store_explicit(&exec->producer_waiting, true, memory_order_relaxed);
++   atomic_thread_fence(memory_order_seq_cst);
++   while (!pred(exec, arg) && !(until_fatal && exec->ctx->cs_fatal_error))
++      npt_cnd_wait_rel_ns(&exec->cond, &exec->mutex, 1000ull * 1000);
++   atomic_store_explicit(&exec->producer_waiting, false, memory_order_relaxed);
++   mtx_unlock(&exec->mutex);
++}
++
++static bool
++npt_ring_exec_has_room(const struct npt_ring_exec *exec, uint32_t need)
++{
++   const uint32_t w = atomic_load_explicit(&exec->wpos, memory_order_relaxed);
++   const uint32_t r = atomic_load_explicit(&exec->rpos, memory_order_acquire);
++   return exec->size - (w - r) >= need;
++}
++
++static bool
++npt_ring_exec_reached(const struct npt_ring_exec *exec, uint32_t target)
++{
++   return atomic_load_explicit(&exec->rpos, memory_order_acquire) == target;
++}
++
++bool
++npt_ring_exec_fits(const struct npt_ring_exec *exec, uint32_t cmd_size)
++{
++   /* An entry plus the padding before it always fits in an empty queue. */
++   return cmd_size <= exec->size / 2 - 2 * sizeof(struct npt_ring_exec_entry);
++}
++
++bool
++npt_ring_exec_idle(const struct npt_ring_exec *exec)
++{
++   return atomic_load_explicit(&exec->rpos, memory_order_acquire) ==
++          atomic_load_explicit(&exec->wpos, memory_order_relaxed);
++}
++
++void
++npt_ring_exec_drain(struct npt_ring_exec *exec)
++{
++   const uint32_t target = atomic_load_explicit(&exec->wpos, memory_order_relaxed);
++   if (exec->stats_on)
++      exec->stats.drains++;
++   if (npt_ring_exec_reached(exec, target))
++      return;
++   const uint64_t t0 = exec->stats_on ? npt_profile_now_ns() : 0;
++   /* No fatal escape: after one the executor only drains the queue, and
++    * the ring thread counts on nothing running once this returns. */
++   npt_ring_exec_producer_wait(exec, npt_ring_exec_reached, target, false);
++   if (exec->stats_on) {
++      const uint64_t ns = npt_profile_now_ns() - t0;
++      exec->stats.drain_waits++;
++      exec->stats.drain_ns += ns;
++      if (ns > exec->stats.drain_max_ns)
++         exec->stats.drain_max_ns = ns;
++   }
++}
++
++bool
++npt_ring_exec_push(struct npt_ring_exec *exec, const void *cmd, uint32_t size,
++                   uint32_t end)
++{
++   if (exec->ctx->cs_fatal_error)
++      return false;
++
++   if (exec->stats_on) {
++      if (cmd)
++         exec->stats.deferred++;
++      else
++         exec->stats.markers++;
++      npt_ring_exec_stats_maybe_log(exec);
++   }
++
++   const uint32_t cmd_size = cmd ? size : 0;
++   const uint32_t align = sizeof(struct npt_ring_exec_entry);
++   const uint32_t need =
++      (uint32_t)((align + cmd_size + align - 1) & ~(align - 1));
++   uint32_t w = atomic_load_explicit(&exec->wpos, memory_order_relaxed);
++   const uint32_t contiguous = exec->size - (w & exec->mask);
++
++   /* Entries never wrap: pad to the end of the buffer first. */
++   if (contiguous < need) {
++      if (!npt_ring_exec_has_room(exec, contiguous + need))
++         npt_ring_exec_producer_wait(exec, npt_ring_exec_has_room, contiguous + need,
++                                     true);
++      if (exec->ctx->cs_fatal_error)
++         return false;
++      struct npt_ring_exec_entry *pad = npt_ring_exec_entry_at(exec, w);
++      pad->size = contiguous;
++      pad->end = NPT_RING_EXEC_PAD_END;
++      pad->cmd_size = 0;
++      pad->pad = 0;
++      w += contiguous;
++   } else if (!npt_ring_exec_has_room(exec, need)) {
++      npt_ring_exec_producer_wait(exec, npt_ring_exec_has_room, need, true);
++      if (exec->ctx->cs_fatal_error)
++         return false;
++   }
++
++   struct npt_ring_exec_entry *e = npt_ring_exec_entry_at(exec, w);
++   e->size = need;
++   e->end = end;
++   e->cmd_size = cmd_size;
++   e->pad = 0;
++   if (cmd_size) {
++      memcpy(e + 1, cmd, cmd_size);
++      struct npt_command_header hdr;
++      memcpy(&hdr, cmd, sizeof(hdr));
++      if (hdr.cmd_type == npt_ring_exec_release_cmd) {
++         e->pad = 1;
++         npt_ring_exec_note_release(exec, hdr.object_id, 1);
++         atomic_fetch_add_explicit(&exec->releases_queued, 1, memory_order_relaxed);
++      }
++   }
++   atomic_store_explicit(&exec->wpos, w + need, memory_order_release);
++   npt_ring_exec_wake_consumer(exec);
++   return true;
++}
++
++/* Consumer: wait for an entry.  False once told to stop with nothing
++ * queued. */
++static bool
++npt_ring_exec_wait_work(struct npt_ring_exec *exec, uint32_t r)
++{
++   /* The decode thread pushes in bursts: a short spin catches the next
++    * command of one without a futex round trip. */
++   for (uint32_t i = 0; i < 256; i++) {
++      if (atomic_load_explicit(&exec->wpos, memory_order_acquire) != r)
++         return true;
++      if (atomic_load_explicit(&exec->stop, memory_order_acquire))
++         return false;
++      thrd_yield();
++   }
++   mtx_lock(&exec->mutex);
++   atomic_store_explicit(&exec->consumer_sleeping, true, memory_order_relaxed);
++   atomic_thread_fence(memory_order_seq_cst);
++   bool have = false;
++   for (;;) {
++      have = atomic_load_explicit(&exec->wpos, memory_order_acquire) != r;
++      if (have || atomic_load_explicit(&exec->stop, memory_order_acquire))
++         break;
++      npt_cnd_wait_rel_ns(&exec->cond, &exec->mutex, 100ull * 1000 * 1000);
++   }
++   atomic_store_explicit(&exec->consumer_sleeping, false, memory_order_relaxed);
++   mtx_unlock(&exec->mutex);
++   return have;
++}
++
++static int
++npt_ring_exec_thread(void *arg)
++{
++   struct npt_ring_exec *exec = arg;
++   struct npt_ring *ring = exec->ring;
++   char name[16];
++   snprintf(name, sizeof(name), "npt-exec-%u", exec->ctx->ctx_id);
++   u_thread_setname(name);
++   /* Long waits (an object another ring has yet to register) are allowed
++    * on ring threads only; this one is part of its ring. */
++   npt_ring_set_current(ring);
++
++   uint32_t r = atomic_load_explicit(&exec->rpos, memory_order_relaxed);
++   for (;;) {
++      if (atomic_load_explicit(&exec->wpos, memory_order_acquire) == r &&
++          !npt_ring_exec_wait_work(exec, r))
++         break;
++
++      const struct npt_ring_exec_entry *e = npt_ring_exec_entry_at(exec, r);
++      if (e->end != NPT_RING_EXEC_PAD_END) {
++         /* After a fatal error the queue is only drained. */
++         if (e->cmd_size && !exec->ctx->cs_fatal_error) {
++            npt_cs_decoder_set_buffer_stream(&exec->decoder, e + 1, e->cmd_size);
++            npt_context_dispatch_one_command(exec->ctx, &exec->dispatch,
++                                             &exec->decoder, &exec->encoder);
++            npt_cs_decoder_reset(&exec->decoder);
++         }
++         if (e->pad) {
++            struct npt_command_header hdr;
++            memcpy(&hdr, e + 1, sizeof(hdr));
++            npt_ring_exec_note_release(exec, hdr.object_id, -1);
++            atomic_fetch_sub_explicit(&exec->releases_queued, 1, memory_order_release);
++         }
++         npt_ring_on_done(ring, e->end);
++      }
++      r += e->size;
++      atomic_store_explicit(&exec->rpos, r, memory_order_release);
++      npt_ring_exec_wake_producer(exec);
++   }
++   return 0;
++}
++
++struct npt_ring_exec *
++npt_ring_exec_create(struct npt_ring *ring)
++{
++   struct npt_ring_exec *exec = calloc(1, sizeof(*exec));
++   if (!exec)
++      return NULL;
++   exec->ring = ring;
++   exec->ctx = ring->context;
++   const char *stats = getenv("NPT_RING_EXEC_STATS");
++   exec->stats_on = stats && stats[0] == '1';
++   /* Nothing has run past where the decode loop starts reading. */
++   atomic_store_explicit(&ring->done, ring->buffer.cur, memory_order_relaxed);
++
++   /* Room for two full reads of the ring: the decode thread reads at most
++    * a ring's worth at a time. */
++   exec->size = MAX2(ring->buffer.size * 2, 1u << 20);
++   exec->mask = exec->size - 1;
++   exec->buf = malloc(exec->size);
++   if (!exec->buf)
++      goto err_buf;
++   if (npt_cs_decoder_init(&exec->decoder, &exec->ctx->cs_fatal_error))
++      goto err_decoder;
++   if (npt_cs_encoder_init(&exec->encoder, &exec->ctx->cs_fatal_error))
++      goto err_encoder;
++   exec->dispatch = exec->ctx->dispatch;
++   exec->dispatch.decoder = &exec->decoder;
++   exec->dispatch.encoder = &exec->encoder;
++   exec->release_ids = _mesa_hash_table_u64_create(NULL);
++   if (!exec->release_ids)
++      goto err_release_ids;
++   if (mtx_init(&exec->release_mutex, mtx_plain) != thrd_success)
++      goto err_release_mutex;
++   if (mtx_init(&exec->mutex, mtx_plain) != thrd_success)
++      goto err_mutex;
++   if (cnd_init(&exec->cond) != thrd_success)
++      goto err_cond;
++   if (thrd_create(&exec->thread, npt_ring_exec_thread, exec) != thrd_success)
++      goto err_thread;
++   exec->started = true;
++   return exec;
++
++err_thread:
++   cnd_destroy(&exec->cond);
++err_cond:
++   mtx_destroy(&exec->mutex);
++err_mutex:
++   mtx_destroy(&exec->release_mutex);
++err_release_mutex:
++   _mesa_hash_table_u64_destroy(exec->release_ids, NULL);
++err_release_ids:
++   npt_cs_encoder_fini(&exec->encoder);
++err_encoder:
++   npt_cs_decoder_fini(&exec->decoder);
++err_decoder:
++   free(exec->buf);
++err_buf:
++   free(exec);
++   return NULL;
++}
++
++void
++npt_ring_exec_destroy(struct npt_ring_exec *exec)
++{
++   if (!exec)
++      return;
++   if (exec->started) {
++      mtx_lock(&exec->mutex);
++      atomic_store_explicit(&exec->stop, true, memory_order_release);
++      cnd_broadcast(&exec->cond);
++      mtx_unlock(&exec->mutex);
++      thrd_join(exec->thread, NULL);
++   }
++   cnd_destroy(&exec->cond);
++   mtx_destroy(&exec->mutex);
++   mtx_destroy(&exec->release_mutex);
++   _mesa_hash_table_u64_destroy(exec->release_ids, NULL);
++   npt_cs_encoder_fini(&exec->encoder);
++   npt_cs_decoder_fini(&exec->decoder);
++   free(exec->buf);
++   free(exec);
++}
+diff --git a/src/neptune/npt_ring_exec.h b/src/neptune/npt_ring_exec.h
+new file mode 100644
+index 00000000..5cd71970
+--- /dev/null
++++ b/src/neptune/npt_ring_exec.h
+@@ -0,0 +1,75 @@
++/*
++ * Copyright 2026 lyon-vgpu
++ * SPDX-License-Identifier: MIT
++ *
++ * A ring's executor: runs the ring's reply-less commands behind its decode.
++ */
++
++#ifndef NPT_RING_EXEC_H
++#define NPT_RING_EXEC_H
++
++#include "npt_common.h"
++
++struct npt_ring;
++struct npt_ring_exec;
++struct npt_command_header;
++
++/* What the decode loop does with a command when its ring has an executor
++ * (npt_ring_exec_classify). */
++enum npt_ring_exec_class {
++   /* Copied to the executor; the head may pass it at once. */
++   NPT_RING_EXEC_DEFER,
++   /* Run on the decode thread at once, ahead of what the executor still
++    * has queued, if npt_ring_exec_ahead_ok agrees; SYNC otherwise. */
++   NPT_RING_EXEC_AHEAD,
++   /* Run on the decode thread once the executor has run everything
++    * before it. */
++   NPT_RING_EXEC_SYNC,
++};
++
++/* Whether NPT_RING_EXECUTOR asks for executors (read once). */
++bool
++npt_ring_exec_enabled(void);
++
++struct npt_ring_exec *
++npt_ring_exec_create(struct npt_ring *ring);
++
++/* Runs what is queued, then stops the thread and frees the executor.
++ * Called by the ring thread on its way out. */
++void
++npt_ring_exec_destroy(struct npt_ring_exec *exec);
++
++enum npt_ring_exec_class
++npt_ring_exec_classify(const struct npt_command_header *hdr);
++
++/* Whether the AHEAD command at `cmd` (cmd_size bytes) may run now. */
++bool
++npt_ring_exec_ahead_ok(struct npt_ring *ring, const uint8_t *cmd);
++
++/* Queue `size` bytes of command for the executor; `end` is the ring
++ * position after it.  With cmd NULL, a marker: the executor runs nothing,
++ * it only moves the ring's done position to `end` in order.  False once
++ * the context is fatal. */
++bool
++npt_ring_exec_push(struct npt_ring_exec *exec, const void *cmd, uint32_t size,
++                   uint32_t end);
++
++/* Wait until the executor has run everything queued so far.  Decode
++ * thread only. */
++void
++npt_ring_exec_drain(struct npt_ring_exec *exec);
++
++/* Whether a command of cmd_size bytes can be queued at all; a larger one
++ * runs SYNC. */
++bool
++npt_ring_exec_fits(const struct npt_ring_exec *exec, uint32_t cmd_size);
++
++/* Count a command run SYNC (NPT_RING_EXEC_STATS). */
++void
++npt_ring_exec_note_sync(struct npt_ring_exec *exec, uint32_t cmd_type);
++
++/* Nothing queued or running. */
++bool
++npt_ring_exec_idle(const struct npt_ring_exec *exec);
++
++#endif /* NPT_RING_EXEC_H */
+diff --git a/tests/meson.build b/tests/meson.build
+index 01c1bc31..3bcac78b 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -129,6 +129,7 @@ if with_neptune
+       ['test_neptune_init', 'test_neptune_init.c'],
+       ['test_neptune_async_create', 'test_neptune_async_create.c'],
+       ['test_neptune_lazy_list', 'test_neptune_lazy_list.c'],
++      ['test_neptune_ring_exec', 'test_neptune_ring_exec.c'],
+    ]
+ 
+    # Neptune init forks the render server, so point at the in-tree
+diff --git a/tests/test_neptune_ring_exec.c b/tests/test_neptune_ring_exec.c
+new file mode 100644
+index 00000000..2d45139e
+--- /dev/null
++++ b/tests/test_neptune_ring_exec.c
+@@ -0,0 +1,563 @@
++/*
++ * Copyright 2026 lyon-vgpu
++ * SPDX-License-Identifier: MIT
++ *
++ * npt_ring_exec.c: a ring's executor runs queued commands in order on its
++ * own thread and moves the ring's done position behind them; the decode
++ * thread runs QueryInterface and CreateCommandList ahead of it only when
++ * nothing queued can matter to them; a list created ahead stays out of
++ * ExecuteCommandLists until its ring has caught up.  A stand-in ring with
++ * a real executor thread, and fake COM objects for the backend.
++ */
++
++#include "config.h"
++
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "neptune/npt_context.h"
++#include "neptune/npt_overrides.h"
++#include "neptune/npt_ring.h"
++#include "neptune/npt_ring_exec.h"
++#include "neptune/neptune-protocol/npt_protocol_defs.h"
++#include "neptune/neptune-protocol/npt_protocol_transport.h"
++#include "neptune/neptune-protocol/npt_protocol_host_id3d12device.h"
++
++static int tests_run = 0;
++static int tests_failed = 0;
++
++#define RUN_TEST(fn)                                     \
++   do {                                                  \
++      tests_run++;                                       \
++      printf("  %-50s ", #fn);                           \
++      fflush(stdout);                                    \
++      if (fn()) {                                        \
++         printf("PASS\n");                               \
++      } else {                                           \
++         printf("FAIL\n");                               \
++         tests_failed++;                                 \
++      }                                                  \
++   } while (0)
++
++#define EXPECT(cond)                                     \
++   do {                                                  \
++      if (!(cond)) {                                     \
++         fprintf(stderr, "    EXPECT failed: %s:%d: %s\n", \
++                 __FILE__, __LINE__, #cond);             \
++         return 0;                                       \
++      }                                                  \
++   } while (0)
++
++#define CMD(iface, method) ((0xFFu << 24) | ((uint32_t)(iface) << 8) | (uint32_t)(method))
++
++/* ---------------------------------------------------------------------- */
++/* Fakes                                                                  */
++/* ---------------------------------------------------------------------- */
++
++struct fake {
++   void *const *vtbl;
++   atomic_int refs;
++   int resets;
++   /* Released objects record their turn and the ring's done position. */
++   int released_at;
++   uint32_t done_at_release;
++   /* Release spins while this is set. */
++   atomic_bool hold;
++};
++
++static struct npt_ring *the_ring;
++static atomic_int release_turn;
++
++static HRESULT NPT_STDMETHODCALLTYPE
++fake_qi(void *self, const GUID *riid, void **out)
++{
++   (void)riid;
++   atomic_fetch_add(&((struct fake *)self)->refs, 1);
++   *out = self;
++   return 0;
++}
++
++static uint32_t NPT_STDMETHODCALLTYPE
++fake_add_ref(void *self)
++{
++   return atomic_fetch_add(&((struct fake *)self)->refs, 1) + 1;
++}
++
++static uint32_t NPT_STDMETHODCALLTYPE
++fake_release(void *self)
++{
++   struct fake *f = self;
++   while (atomic_load(&f->hold))
++      thrd_yield();
++   int left = atomic_fetch_sub(&f->refs, 1) - 1;
++   if (!left) {
++      f->released_at = atomic_fetch_add(&release_turn, 1);
++      if (the_ring)
++         f->done_at_release = npt_ring_load_done(the_ring);
++   }
++   return left;
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++list_reset(void *self, ID3D12CommandAllocator *allocator, ID3D12PipelineState *state)
++{
++   (void)allocator; (void)state;
++   ((struct fake *)self)->resets++;
++   return 0;
++}
++
++static void *list_vtbl[NPT_VTBL_ID3D12GraphicsCommandList_Reset + 1];
++static void *plain_vtbl[3];
++static void *device_vtbl[NPT_VTBL_ID3D12Device4_CreateCommandList1 + 1];
++
++#define MAX_FAKES 64
++static struct fake lists[MAX_FAKES];
++static int lists_made;
++static struct fake objects[MAX_FAKES];
++static struct fake device, allocator;
++
++static HRESULT NPT_STDMETHODCALLTYPE
++device_create1(void *self, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
++               D3D12_COMMAND_LIST_FLAGS flags, const IID *riid, void **out)
++{
++   (void)self; (void)node_mask; (void)type; (void)flags; (void)riid;
++   struct fake *l = &lists[lists_made++];
++   memset(l, 0, sizeof(*l));
++   l->vtbl = (void *const *)list_vtbl;
++   atomic_init(&l->refs, 1);
++   *out = l;
++   return 0;
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++original_create(void *self, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
++                ID3D12CommandAllocator *alloc, ID3D12PipelineState *state,
++                const IID *riid, void **out)
++{
++   HRESULT hr = device_create1(self, node_mask, type, 0, riid, out);
++   list_reset(*out, alloc, state);
++   return hr;
++}
++
++static void
++fake_init(struct fake *f, void *vtbl)
++{
++   memset(f, 0, sizeof(*f));
++   f->vtbl = (void *const *)vtbl;
++   f->released_at = -1;
++   atomic_init(&f->refs, 1);
++}
++
++static void
++fakes_init(void)
++{
++   list_vtbl[0] = plain_vtbl[0] = device_vtbl[0] = (void *)fake_qi;
++   list_vtbl[1] = plain_vtbl[1] = device_vtbl[1] = (void *)fake_add_ref;
++   list_vtbl[2] = plain_vtbl[2] = device_vtbl[2] = (void *)fake_release;
++   list_vtbl[NPT_VTBL_ID3D12GraphicsCommandList_Reset] = (void *)list_reset;
++   device_vtbl[NPT_VTBL_ID3D12Device4_CreateCommandList1] = (void *)device_create1;
++   fake_init(&device, device_vtbl);
++   fake_init(&allocator, plain_vtbl);
++   for (int i = 0; i < MAX_FAKES; i++)
++      fake_init(&objects[i], plain_vtbl);
++   lists_made = 0;
++   atomic_store(&release_turn, 0);
++}
++
++static void
++retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
++{
++   (void)ctx_id; (void)ring_idx; (void)fence_id;
++}
++
++/* ---------------------------------------------------------------------- */
++/* A stand-in ring: what the executor and the done position use of one     */
++/* ---------------------------------------------------------------------- */
++
++static struct npt_context *ctx;
++static struct npt_dispatch_context dispatch;
++
++static int
++setup(void)
++{
++   fakes_init();
++   ctx = npt_context_create(1, retire_fence, 4, "test");
++   if (!ctx)
++      return 0;
++   memset(&dispatch, 0, sizeof(dispatch));
++   dispatch.data = ctx;
++
++   struct npt_ring *ring = calloc(1, sizeof(*ring));
++   if (!ring)
++      return 0;
++   ring->context = ctx;
++   ring->id = 7;
++   ring->buffer.size = 4096;
++   ring->buffer.mask = 4095;
++   ring->buffer.cur = 1000;
++   if (npt_cs_decoder_init(&ring->decoder, &ctx->cs_fatal_error))
++      return 0;
++   mtx_init(&ring->watch_mutex, mtx_plain);
++   list_inithead(&ring->watch);
++   ring->exec = npt_ring_exec_create(ring);
++   if (!ring->exec)
++      return 0;
++   the_ring = ring;
++   return 1;
++}
++
++static void
++teardown(void)
++{
++   struct npt_ring *ring = the_ring;
++   npt_ring_exec_drain(ring->exec);
++   npt_lazy_list_forget_ring(ctx, ring);
++   npt_ring_exec_destroy(ring->exec);
++   the_ring = NULL;
++   npt_cs_decoder_fini(&ring->decoder);
++   mtx_destroy(&ring->watch_mutex);
++   free(ring);
++   npt_context_destroy(ctx);
++}
++
++/* A COM_RELEASE of `id` followed by `waits` wait entries (id 0: a no-op
++ * of that size). */
++static uint32_t
++release_cmd(uint8_t *buf, uint64_t id, uint32_t waits)
++{
++   struct npt_command_header hdr = {
++      .cmd_type = NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM,
++                                         NPT_TRANSPORT_COM_RELEASE),
++      .object_id = id,
++      .cmd_size = sizeof(hdr) + waits * sizeof(struct npt_cmd_com_release_wait),
++   };
++   memcpy(buf, &hdr, sizeof(hdr));
++   memset(buf + sizeof(hdr), 0, hdr.cmd_size - sizeof(hdr));
++   return hdr.cmd_size;
++}
++
++static uint32_t
++qi_cmd(uint8_t *buf, uint64_t src, uint64_t new_id)
++{
++   struct npt_cmd_com_query_interface cmd;
++   memset(&cmd, 0, sizeof(cmd));
++   cmd.header.cmd_type = NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM,
++                                                NPT_TRANSPORT_COM_QUERY_INTERFACE);
++   cmd.header.cmd_flags = NPT_CMD_FLAG_REPLY;
++   cmd.header.object_id = src;
++   cmd.header.cmd_size = sizeof(cmd);
++   cmd.guest_id = new_id;
++   memcpy(buf, &cmd, sizeof(cmd));
++   return sizeof(cmd);
++}
++
++/* ID3D12Device::CreateCommandList as the guest encodes it. */
++static uint32_t
++create_list_cmd(uint8_t *buf, uint64_t device_id, int32_t type,
++                uint64_t allocator_id, uint64_t pso_id, uint64_t new_id)
++{
++   uint8_t *p = buf + sizeof(struct npt_command_header);
++   const uint32_t node_mask = 0;
++   const uint64_t one = 1;
++   memcpy(p, &node_mask, 4); p += 4;
++   memcpy(p, &type, 4); p += 4;
++   memcpy(p, &allocator_id, 8); p += 8;
++   memcpy(p, &pso_id, 8); p += 8;
++   memcpy(p, &one, 8); p += 8;
++   memcpy(p, &NPT_IID_ID3D12GraphicsCommandList, 16); p += 16;
++   memcpy(p, &new_id, 8); p += 8;
++   struct npt_command_header hdr = {
++      .cmd_type = CMD(NPT_IFACE_ID_ID3D12Device, NPT_METHOD_ID3D12Device_CreateCommandList),
++      .object_id = device_id,
++      .cmd_size = (uint32_t)(p - buf),
++   };
++   memcpy(buf, &hdr, sizeof(hdr));
++   return hdr.cmd_size;
++}
++
++static struct fake *
++create_list(uint64_t guest_id)
++{
++   struct npt_command_ID3D12Device_CreateCommandList args;
++   void *out = NULL;
++   memset(&args, 0, sizeof(args));
++   args._self = &device;
++   args.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
++   args.pCommandAllocator = (ID3D12CommandAllocator *)&allocator;
++   args.riid = &NPT_IID_ID3D12GraphicsCommandList;
++   args.ppCommandList = &out;
++   if (NPT_FAILED(npt_override_ID3D12Device_CreateCommandList(&dispatch, &args, original_create)))
++      return NULL;
++   npt_context_register_object(ctx, guest_id, out,
++                               NPT_OBJECT_TYPE_ID3D12GRAPHICSCOMMANDLIST);
++   return out;
++}
++
++static void
++execute_command_lists(void)
++{
++   npt_lazy_list_before_command(ctx, CMD(NPT_IFACE_ID_ID3D12CommandQueue,
++                                         NPT_METHOD_ID3D12CommandQueue_ExecuteCommandLists),
++                                900);
++}
++
++/* ---------------------------------------------------------------------- */
++/* Tests                                                                  */
++/* ---------------------------------------------------------------------- */
++
++static int
++test_classify(void)
++{
++   struct npt_command_header h = { 0 };
++#define CLS(type, flags) (h.cmd_type = (type), h.cmd_flags = (flags), npt_ring_exec_classify(&h))
++   const uint32_t qi = NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM,
++                                              NPT_TRANSPORT_COM_QUERY_INTERFACE);
++   const uint32_t rel = NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM,
++                                               NPT_TRANSPORT_COM_RELEASE);
++   const uint32_t stream = NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_CORE,
++                                                  NPT_TRANSPORT_CORE_SET_REPLY_STREAM);
++   const uint32_t draw = CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                             NPT_METHOD_ID3D12GraphicsCommandList_DrawInstanced);
++   const uint32_t create = CMD(NPT_IFACE_ID_ID3D12Device,
++                               NPT_METHOD_ID3D12Device_CreateCommandList);
++   EXPECT(CLS(qi, NPT_CMD_FLAG_REPLY) == NPT_RING_EXEC_AHEAD);
++   EXPECT(CLS(qi, 0) == NPT_RING_EXEC_AHEAD);
++   EXPECT(CLS(stream, 0) == NPT_RING_EXEC_AHEAD);
++   EXPECT(CLS(create, 0) == NPT_RING_EXEC_AHEAD);
++   EXPECT(CLS(rel, 0) == NPT_RING_EXEC_DEFER);
++   EXPECT(CLS(rel, NPT_CMD_FLAG_REPLY) == NPT_RING_EXEC_SYNC);
++   EXPECT(CLS(draw, 0) == NPT_RING_EXEC_DEFER);
++   EXPECT(CLS(draw, NPT_CMD_FLAG_REPLY) == NPT_RING_EXEC_SYNC);
++   EXPECT(CLS(CMD(NPT_IFACE_ID_ID3D12Resource, NPT_METHOD_ID3D12Resource_Unmap), 0) ==
++          NPT_RING_EXEC_SYNC);
++   EXPECT(CLS(CMD(NPT_IFACE_ID_IDXGISwapChain, 8), 0) == NPT_RING_EXEC_SYNC);
++   EXPECT(CLS(NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_EVENT, 3), 0) ==
++          NPT_RING_EXEC_SYNC);
++   EXPECT(CLS(NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM, 7), 0) ==
++          NPT_RING_EXEC_SYNC);
++#undef CLS
++   return 1;
++}
++
++/* Releases run in queue order, each seeing done at the end of the command
++ * before it; markers move done in order. */
++static int
++test_runs_in_order_and_moves_done(void)
++{
++   EXPECT(setup());
++   uint8_t buf[64];
++   uint32_t pos = 1000;
++   uint32_t end_before[MAX_FAKES];
++   EXPECT(npt_ring_load_done(the_ring) == 1000);
++   for (int i = 0; i < MAX_FAKES; i++) {
++      npt_context_register_object(ctx, 100 + i, &objects[i], NPT_OBJECT_TYPE_IUNKNOWN);
++      /* A marker between every other pair. */
++      if (i % 2) {
++         pos += 40;
++         EXPECT(npt_ring_exec_push(the_ring->exec, NULL, 0, pos));
++      }
++      end_before[i] = pos;
++      const uint32_t n = release_cmd(buf, 100 + i, 0);
++      pos += n;
++      EXPECT(npt_ring_exec_push(the_ring->exec, buf, n, pos));
++   }
++   npt_ring_exec_drain(the_ring->exec);
++   EXPECT(npt_ring_exec_idle(the_ring->exec));
++   EXPECT(npt_ring_load_done(the_ring) == pos);
++   for (int i = 0; i < MAX_FAKES; i++) {
++      EXPECT(atomic_load(&objects[i].refs) == 0);
++      EXPECT(objects[i].released_at == i);
++      EXPECT(objects[i].done_at_release == end_before[i]);
++      EXPECT(!npt_context_has_object(ctx, 100 + i));
++   }
++   teardown();
++   return 1;
++}
++
++/* Many entries of mixed sizes through a queue that wraps (and pads) over
++ * and over, the producer often waiting for room. */
++static int
++test_wraps_under_load(void)
++{
++   EXPECT(setup());
++   uint8_t buf[4096];
++   uint32_t pos = 0xFFFF0000u; /* done wraps too */
++   int real = 0;
++   for (int i = 0; i < 200000; i++) {
++      uint32_t n;
++      if (i % 3 == 2) {
++         pos += 8;
++         EXPECT(npt_ring_exec_push(the_ring->exec, NULL, 0, pos));
++         continue;
++      }
++      if (i % 5000 == 0 && real < MAX_FAKES) {
++         npt_context_register_object(ctx, 100 + real, &objects[real], NPT_OBJECT_TYPE_IUNKNOWN);
++         n = release_cmd(buf, 100 + real, 0);
++         real++;
++      } else {
++         n = release_cmd(buf, 0, (uint32_t)(i * 7919u) % 200u);
++      }
++      pos += n;
++      EXPECT(npt_ring_exec_push(the_ring->exec, buf, n, pos));
++   }
++   npt_ring_exec_drain(the_ring->exec);
++   EXPECT(npt_ring_load_done(the_ring) == pos);
++   EXPECT(!ctx->cs_fatal_error);
++   for (int i = 0; i < real; i++) {
++      EXPECT(objects[i].released_at == i);
++      EXPECT(atomic_load(&objects[i].refs) == 0);
++   }
++   teardown();
++   return 1;
++}
++
++static int
++test_query_interface_ahead(void)
++{
++   EXPECT(setup());
++   uint8_t buf[256];
++   /* No source yet: it may still be in the queue. */
++   qi_cmd(buf, 50, 51);
++   EXPECT(!npt_ring_exec_ahead_ok(the_ring, buf));
++   npt_context_register_object(ctx, 50, &objects[0], NPT_OBJECT_TYPE_IUNKNOWN);
++   EXPECT(npt_ring_exec_ahead_ok(the_ring, buf));
++   /* The new id is taken: a queued release may be about to free it. */
++   npt_context_register_object(ctx, 51, &objects[1], NPT_OBJECT_TYPE_IUNKNOWN);
++   EXPECT(!npt_ring_exec_ahead_ok(the_ring, buf));
++   qi_cmd(buf, 50, 52);
++   EXPECT(npt_ring_exec_ahead_ok(the_ring, buf));
++
++   /* A queued release of another object does not hold it back... */
++   npt_context_register_object(ctx, 60, &objects[2], NPT_OBJECT_TYPE_IUNKNOWN);
++   npt_context_register_object(ctx, 61, &objects[3], NPT_OBJECT_TYPE_IUNKNOWN);
++   atomic_store(&objects[2].hold, true);
++   uint8_t rel[64];
++   uint32_t n = release_cmd(rel, 60, 0);
++   EXPECT(npt_ring_exec_push(the_ring->exec, rel, n, 100));
++   n = release_cmd(rel, 61, 0);
++   EXPECT(npt_ring_exec_push(the_ring->exec, rel, n, 200));
++   EXPECT(npt_ring_exec_ahead_ok(the_ring, buf));
++   /* ...one of the source does... */
++   n = release_cmd(rel, 50, 0);
++   EXPECT(npt_ring_exec_push(the_ring->exec, rel, n, 300));
++   EXPECT(!npt_ring_exec_ahead_ok(the_ring, buf));
++   atomic_store(&objects[2].hold, false);
++   npt_ring_exec_drain(the_ring->exec);
++   EXPECT(npt_ring_load_done(the_ring) == 300);
++   EXPECT(!npt_context_has_object(ctx, 50));
++
++   /* ...and so does one of another id of the same object. */
++   npt_context_register_object(ctx, 70, &objects[4], NPT_OBJECT_TYPE_IUNKNOWN);
++   atomic_fetch_add(&objects[4].refs, 1);
++   npt_context_register_object(ctx, 71, &objects[4], NPT_OBJECT_TYPE_IUNKNOWN);
++   npt_context_register_object(ctx, 80, &objects[5], NPT_OBJECT_TYPE_IUNKNOWN);
++   qi_cmd(buf, 70, 72);
++   EXPECT(npt_ring_exec_ahead_ok(the_ring, buf));
++   atomic_store(&objects[5].hold, true);
++   n = release_cmd(rel, 80, 0);
++   EXPECT(npt_ring_exec_push(the_ring->exec, rel, n, 400));
++   n = release_cmd(rel, 71, 0);
++   EXPECT(npt_ring_exec_push(the_ring->exec, rel, n, 500));
++   EXPECT(!npt_ring_exec_ahead_ok(the_ring, buf));
++   atomic_store(&objects[5].hold, false);
++   npt_ring_exec_drain(the_ring->exec);
++   EXPECT(npt_ring_exec_ahead_ok(the_ring, buf));
++   npt_context_release_object(ctx, 70);
++
++   npt_context_release_object(ctx, 51);
++   teardown();
++   return 1;
++}
++
++static int
++test_create_command_list_ahead(void)
++{
++   EXPECT(setup());
++   uint8_t buf[256];
++   create_list_cmd(buf, 10, D3D12_COMMAND_LIST_TYPE_DIRECT, 11, 0, 30);
++   /* Device and allocator unknown yet. */
++   EXPECT(!npt_ring_exec_ahead_ok(the_ring, buf));
++   npt_context_register_object(ctx, 10, &device, NPT_OBJECT_TYPE_ID3D12DEVICE);
++   EXPECT(!npt_ring_exec_ahead_ok(the_ring, buf));
++   npt_context_register_object(ctx, 11, &allocator, NPT_OBJECT_TYPE_ID3D12COMMANDALLOCATOR);
++   EXPECT(npt_ring_exec_ahead_ok(the_ring, buf));
++   EXPECT(!ctx->cs_fatal_error);
++   /* An initial state still in the queue. */
++   create_list_cmd(buf, 10, D3D12_COMMAND_LIST_TYPE_DIRECT, 11, 12, 30);
++   EXPECT(!npt_ring_exec_ahead_ok(the_ring, buf));
++   /* Bundles are never parked. */
++   create_list_cmd(buf, 10, D3D12_COMMAND_LIST_TYPE_BUNDLE, 11, 0, 30);
++   EXPECT(!npt_ring_exec_ahead_ok(the_ring, buf));
++   /* The new id still names an object. */
++   npt_context_register_object(ctx, 30, &objects[0], NPT_OBJECT_TYPE_IUNKNOWN);
++   create_list_cmd(buf, 10, D3D12_COMMAND_LIST_TYPE_DIRECT, 11, 0, 30);
++   EXPECT(!npt_ring_exec_ahead_ok(the_ring, buf));
++   EXPECT(!ctx->cs_fatal_error);
++   /* The ring decoder is left as it was. */
++   EXPECT(!the_ring->decoder.saved_state_valid);
++
++   npt_context_release_object(ctx, 30);
++   /* The registrations hold refs on the fakes; drop them. */
++   npt_context_release_object(ctx, 10);
++   npt_context_release_object(ctx, 11);
++   teardown();
++   return 1;
++}
++
++static int
++test_list_created_ahead_waits_for_its_ring(void)
++{
++   EXPECT(setup());
++   atomic_store(&the_ring->done, 100);
++   npt_lazy_list_set_ahead(the_ring, 200);
++   struct fake *a = create_list(40);
++   npt_lazy_list_set_ahead(NULL, 0);
++   struct fake *b = create_list(41); /* not ahead */
++   EXPECT(a && b);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 2);
++
++   /* The ring has not reached a's CreateCommandList: this Execute cannot
++    * name it. */
++   execute_command_lists();
++   EXPECT(a->resets == 0);
++   EXPECT(b->resets == 1);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 1);
++
++   atomic_store(&the_ring->done, 200);
++   execute_command_lists();
++   EXPECT(a->resets == 1);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 0);
++
++   /* Once the ring is gone its lists wait on nothing. */
++   npt_lazy_list_set_ahead(the_ring, 5000);
++   struct fake *c = create_list(42);
++   npt_lazy_list_set_ahead(NULL, 0);
++   EXPECT(c);
++   execute_command_lists();
++   EXPECT(c->resets == 0);
++   npt_lazy_list_forget_ring(ctx, the_ring);
++   execute_command_lists();
++   EXPECT(c->resets == 1);
++
++   npt_context_release_object(ctx, 40);
++   npt_context_release_object(ctx, 41);
++   npt_context_release_object(ctx, 42);
++   teardown();
++   return 1;
++}
++
++int
++main(void)
++{
++   printf("Neptune ring executor tests:\n");
++   RUN_TEST(test_classify);
++   RUN_TEST(test_runs_in_order_and_moves_done);
++   RUN_TEST(test_wraps_under_load);
++   RUN_TEST(test_query_interface_ahead);
++   RUN_TEST(test_create_command_list_ahead);
++   RUN_TEST(test_list_created_ahead_waits_for_its_ring);
++   printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
++   return tests_failed ? 1 : 0;
++}
+-- 
+2.56.1
+

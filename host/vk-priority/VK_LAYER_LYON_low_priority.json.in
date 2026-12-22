@@ -1,0 +1,14 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_LYON_low_priority",
+        "type": "GLOBAL",
+        "library_path": "@LIBRARY@",
+        "api_version": "1.4.340",
+        "implementation_version": "1",
+        "description": "lyon-vgpu: the guest's GPU work at low global priority, below the host's windows",
+        "disable_environment": {
+            "LYON_VK_PRIORITY_DISABLE": "1"
+        }
+    }
+}

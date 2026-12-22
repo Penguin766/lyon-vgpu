@@ -1,0 +1,40 @@
+From c2f38c74cbe32976a12f04a7be3bd8a529ed9d30 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Mon, 21 Dec 2026 16:39:24 +0100
+Subject: [PATCH] dxvk: fire fence events in value order
+
+DxvkFence keeps the events SetEventOnCompletion queues in a
+std::priority_queue ordered by operator<, a max-heap: top() is the
+highest value anyone waits for. run() fires events while top() has been
+reached, so an event for value N waits until the highest queued value has
+been reached, then every event fires at once.
+
+A program that keeps several frames' events queued (one per present, each
+on its own frame's value) sees them all complete with the last: under
+Neptune a game rendering 100 frames/s had its present fences retire three
+at a time every 30 ms, and the guest showed one frame in three. Use a
+min-heap.
+---
+ src/dxvk/dxvk_fence.h | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/dxvk/dxvk_fence.h b/src/dxvk/dxvk_fence.h
+index 28cf5e25..e8b44e64 100644
+--- a/src/dxvk/dxvk_fence.h
++++ b/src/dxvk/dxvk_fence.h
+@@ -178,7 +178,11 @@ namespace dxvk {
+     D3DKMT_HANDLE                   m_kmtLocal = 0;
+     D3DKMT_HANDLE                   m_kmtGlobal = 0;
+ 
+-    std::priority_queue<QueueItem>  m_queue;
++    // Smallest value on top: run() fires events while top() has been
++    // reached, so a max-heap would hold every event until the highest
++    // value waited for had been reached, and fire them all at once.
++    std::priority_queue<QueueItem, std::vector<QueueItem>,
++      std::greater<QueueItem>>      m_queue;
+     bool                            m_running    = false;
+ 
+     dxvk::mutex                     m_signalMutex;
+-- 
+2.56.1
+

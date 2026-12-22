@@ -1,0 +1,42 @@
+From 9a976d54c0fe2ee87811391d3ec7fbbca854cfd9 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Mon, 21 Dec 2026 18:28:48 +0100
+Subject: [PATCH] vkd3d: report programmable sample positions tier 1
+
+Under Microsoft's D3D12 runtime, which a Windows guest's paravirtual
+driver puts in front of this library, the tier gates more than
+SetSamplePositions: ResolveSubresourceRegion with a source rectangle, and
+render pass resolves with one (the runtime emulates those with
+ResolveSubresourceRegion for drivers without native render passes). Below
+tier 1 the runtime rejects them and Close fails with E_FAIL, which is how
+Wicked Engine's MSAA passes removed the device. Both resolves are
+implemented here; SetSamplePositions stays a stub, so an app setting
+sample positions gets the standard ones.
+---
+ libs/vkd3d/device.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 4b180e57..ef4dbb7e 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -10290,8 +10290,14 @@ static void d3d12_device_caps_init_feature_options2(struct d3d12_device *device)
+     D3D12_FEATURE_DATA_D3D12_OPTIONS2 *options2 = &device->d3d12_caps.options2;
+ 
+     options2->DepthBoundsTestSupported = features->depthBounds;
+-    /* Requires VK_EXT_sample_locations */
+-    options2->ProgrammableSamplePositionsTier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
++    /* Tier 1, though SetSamplePositions is still a stub (it needs
++     * VK_EXT_sample_locations): under Microsoft's D3D12 runtime, as through
++     * a Windows guest's paravirtual driver, the tier also gates
++     * ResolveSubresourceRegion with a source rectangle and render pass
++     * resolves with one, which the runtime fails at Close below tier 1.
++     * Both are implemented here. An app setting sample positions gets the
++     * standard ones. */
++    options2->ProgrammableSamplePositionsTier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
+ }
+ 
+ static void d3d12_device_caps_init_feature_options3(struct d3d12_device *device)
+-- 
+2.56.1
+

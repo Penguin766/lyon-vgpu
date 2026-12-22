@@ -1,0 +1,343 @@
+From b1977c76b0297c55b5412c4e58ddf3d126c2ddc2 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 21:59:25 +0100
+Subject: [PATCH] neptune: cut the ring executor's per-command overhead
+
+Sampled under the FidelityFX FSR sample, the executor spent a tenth of
+its time in npt_ring_on_done, called after every command with a full
+fence, and 4% in the parked-list check that runs before every COM
+command while any list is parked (in FSR, nearly always): an identity
+lookup and a scan of the table, each under the object mutex. Its
+recording in vkd3d-proton was about 5%.
+
+The executor now publishes the done position as the decode loop
+publishes the head (patch 0006): when its queue runs empty, every
+publish_bytes of ring, after every command while a peer-ring wait, a
+watch or a wait_ring waiter is registered (they announce themselves
+before reading it), and before an ExecuteCommandLists, whose
+materialize-all compares it with where lists created ahead were made.
+The producer wake-up after each command is a plain look at the
+producer's flag, with the fenced pairing once the queue runs empty. And
+each thread remembers the last object it found not parked until
+another list is parked (a generation the park bumps): commands come in
+runs on one list, and a list parked under a reused id is parked after
+that id's last commands ran.
+
+FSR (no vsync, default GPU power profile): the executor's work other
+than waiting -25% (npt_ring_on_done gone from the samples, the
+parked-list check 4.3 -> 0.5%), its CPU 26 -> 21% of a core; the render
+thread's recording 2.7-2.8 -> 1.7-1.9 ms a frame; the frame rate the
+same within run-to-run spread (66.3, 70.1, 70.0 against 67.9, 69.7).
+lyon-d3dtest passes. Tests: test_done_published_in_batches,
+test_not_parked_is_remembered_until_a_park.
+---
+ src/neptune/npt_context.h      |  3 ++
+ src/neptune/npt_lazy_list.c    | 17 +++++++
+ src/neptune/npt_ring_exec.c    | 82 +++++++++++++++++++++++++++-------
+ tests/test_neptune_lazy_list.c | 34 ++++++++++++++
+ tests/test_neptune_ring_exec.c | 49 ++++++++++++++++++++
+ 5 files changed, 169 insertions(+), 16 deletions(-)
+
+diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
+index 7cc435aa..515e5b0c 100644
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -182,6 +182,9 @@ struct npt_context {
+     * without it on every command, so the common case costs one load. */
+    struct npt_lazy_list lazy_lists[NPT_LAZY_LIST_MAX];
+    _Atomic uint32_t lazy_list_count;
++   /* Bumped (under object_mutex) each time a list is parked: a thread
++    * that found an object not parked need not look again until then. */
++   _Atomic uint32_t lazy_park_gen;
+    /* With ring executors: command lists created open (not parked), by
+     * identity, and the identity of the allocator they record on (a key
+     * only, no reference), until an executor routes them
+diff --git a/src/neptune/npt_lazy_list.c b/src/neptune/npt_lazy_list.c
+index 7cd6f764..1d417e98 100644
+--- a/src/neptune/npt_lazy_list.c
++++ b/src/neptune/npt_lazy_list.c
+@@ -334,6 +334,7 @@ npt_override_ID3D12Device_CreateCommandList(
+    for (uint32_t i = 0; i < NPT_LAZY_LIST_MAX; i++) {
+       if (!ctx->lazy_lists[i].list) {
+          ctx->lazy_lists[i] = e;
++         atomic_fetch_add_explicit(&ctx->lazy_park_gen, 1, memory_order_relaxed);
+          atomic_fetch_add_explicit(&ctx->lazy_list_count, 1,
+                                    memory_order_release);
+          parked = true;
+@@ -437,7 +438,23 @@ npt_lazy_list_before_command(struct npt_context *ctx, uint32_t cmd_type,
+       return;
+    }
+ 
++   /* Commands come in runs on one list: an object found not parked stays
++    * so until another list is parked (the generation moves first, under
++    * object_mutex, so a thread that reads the old generation looks the
++    * object up after the park is visible only if it raced the park, and
++    * then its command was not that list's anyway: a list's commands come
++    * after its creation in its ring's order).  A reused id names a new
++    * object, which is parked only through a park. */
++   static _Thread_local const struct npt_context *seen_ctx;
++   static _Thread_local uint64_t seen_id;
++   static _Thread_local uint32_t seen_gen;
++   const uint32_t gen = atomic_load_explicit(&ctx->lazy_park_gen, memory_order_acquire);
++   if (object_id && object_id == seen_id && gen == seen_gen && ctx == seen_ctx)
++      return;
+    npt_lazy_materialize_identity(ctx, npt_context_identity_of_id(ctx, object_id));
++   seen_ctx = ctx;
++   seen_id = object_id;
++   seen_gen = gen;
+ }
+ 
+ void
+diff --git a/src/neptune/npt_ring_exec.c b/src/neptune/npt_ring_exec.c
+index e8e58c3c..77298c81 100644
+--- a/src/neptune/npt_ring_exec.c
++++ b/src/neptune/npt_ring_exec.c
+@@ -230,6 +230,8 @@ struct npt_ring_exec {
+    bool have_pending_done;
+    uint32_t pending_done;
+    atomic_bool done_pending;
++   /* The last done position published (main executor only). */
++   uint32_t published_done;
+    struct npt_ring_exec_route_stats route_stats;
+ };
+ 
+@@ -1223,8 +1225,19 @@ npt_ring_exec_route_stats_maybe_log(struct npt_ring_exec *exec)
+    s->start_ns = now;
+ }
+ 
+-/* Main executor: everything handed to workers has run; publish the done
+- * position held back meanwhile. */
++/* Main executor, nothing outstanding on workers: publish the done
++ * position held back. */
++static void
++npt_ring_exec_publish(struct npt_ring_exec *exec)
++{
++   exec->have_pending_done = false;
++   exec->published_done = exec->pending_done;
++   npt_ring_on_done(exec->ring, exec->pending_done);
++   atomic_store_explicit(&exec->done_pending, false, memory_order_release);
++}
++
++/* Main executor: wait until everything handed to workers has run, then
++ * publish the done position held back meanwhile. */
+ static void
+ npt_ring_exec_settle(struct npt_ring_exec *exec)
+ {
+@@ -1232,12 +1245,37 @@ npt_ring_exec_settle(struct npt_ring_exec *exec)
+       return;
+    if (atomic_load_explicit(&exec->outstanding, memory_order_acquire))
+       npt_ring_exec_main_wait(exec, npt_ring_exec_workers_idle, 0);
+-   exec->have_pending_done = false;
+-   npt_ring_on_done(exec->ring, exec->pending_done);
+-   atomic_store_explicit(&exec->done_pending, false, memory_order_release);
++   npt_ring_exec_publish(exec);
+    npt_ring_exec_wake_producer(exec);
+ }
+ 
++/* Whether to publish the done position after a command that leaves more
++ * queued, as the decode loop publishes the head (patch 0006): every
++ * publish_bytes, and after every command while a peer-ring wait, a watch
++ * or a wait_ring waiter is registered.  Those announce themselves before
++ * they read the done position, so one that registers after this check is
++ * answered by the next command's publish or by the one when the queue
++ * runs empty.  Publishing after every command, with its full fence, was
++ * a tenth of the executor's time under FSR. */
++static inline bool
++npt_ring_exec_done_wanted(const struct npt_ring_exec *exec, uint32_t pos)
++{
++   const struct npt_ring *ring = exec->ring;
++   return pos - exec->published_done >= ring->publish_bytes ||
++          atomic_load_explicit(&ring->peer_waiters, memory_order_relaxed) ||
++          atomic_load_explicit(&ring->watch_pending, memory_order_relaxed) ||
++          atomic_load_explicit(&exec->ctx->wait_ring.id, memory_order_relaxed) == ring->id;
++}
++
++static inline bool
++npt_ring_exec_is_execute(const struct npt_ring_exec_entry *e)
++{
++   struct npt_command_header hdr;
++   memcpy(&hdr, e + 1, sizeof(hdr));
++   return hdr.cmd_type == NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D12CommandQueue,
++                                       NPT_METHOD_ID3D12CommandQueue_ExecuteCommandLists);
++}
++
+ static void
+ npt_ring_exec_main_dispatch(struct npt_ring_exec *exec, const struct npt_ring_exec_entry *e)
+ {
+@@ -1339,24 +1377,35 @@ npt_ring_exec_thread(void *arg)
+       }
+ 
+       const struct npt_ring_exec_entry *e = npt_ring_exec_entry_at(exec, r);
++      const uint32_t next = r + e->size;
++      bool empty = false;
+       if (e->end != NPT_RING_EXEC_PAD_END) {
+-         if (e->cmd_size)
++         if (e->cmd_size) {
++            /* ExecuteCommandLists' materialize-all compares the done
++             * position with where lists created ahead were made. */
++            if (exec->have_pending_done && npt_ring_exec_is_execute(e))
++               npt_ring_exec_settle(exec);
+             npt_ring_exec_main_dispatch(exec, e);
+-         if (!atomic_load_explicit(&exec->outstanding, memory_order_acquire)) {
+-            exec->have_pending_done = false;
+-            npt_ring_on_done(ring, e->end);
+-            atomic_store_explicit(&exec->done_pending, false, memory_order_release);
+-         } else {
+-            exec->have_pending_done = true;
+-            exec->pending_done = e->end;
+-            atomic_store_explicit(&exec->done_pending, true, memory_order_relaxed);
+          }
++         exec->have_pending_done = true;
++         exec->pending_done = e->end;
++         atomic_store_explicit(&exec->done_pending, true, memory_order_relaxed);
++         empty = atomic_load_explicit(&exec->wpos, memory_order_acquire) == next;
++         if (!atomic_load_explicit(&exec->outstanding, memory_order_acquire) &&
++             (empty || npt_ring_exec_done_wanted(exec, e->end)))
++            npt_ring_exec_publish(exec);
+          if (exec->stats_on && exec->worker_count)
+             npt_ring_exec_route_stats_maybe_log(exec);
+       }
+-      r += e->size;
++      r = next;
+       atomic_store_explicit(&exec->rpos, r, memory_order_release);
+-      npt_ring_exec_wake_producer(exec);
++      /* The producer's flag stays set while it waits: a plain look after
++       * every entry, and the fenced pairing once the queue runs empty
++       * (one waiting for room has a full queue behind it). */
++      if (empty)
++         npt_ring_exec_wake_producer(exec);
++      else if (atomic_load_explicit(&exec->producer_waiting, memory_order_relaxed))
++         npt_ring_exec_wake_producer(exec);
+    }
+    return 0;
+ }
+@@ -1514,6 +1563,7 @@ npt_ring_exec_create(struct npt_ring *ring)
+    exec->debug = debug && debug[0] == '1';
+    /* Nothing has run past where the decode loop starts reading. */
+    atomic_store_explicit(&ring->done, ring->buffer.cur, memory_order_relaxed);
++   exec->published_done = ring->buffer.cur;
+ 
+    /* Room for two full reads of the ring: the decode thread reads at most
+     * a ring's worth at a time. */
+diff --git a/tests/test_neptune_lazy_list.c b/tests/test_neptune_lazy_list.c
+index 12e80c18..01a1ed6c 100644
+--- a/tests/test_neptune_lazy_list.c
++++ b/tests/test_neptune_lazy_list.c
+@@ -292,6 +292,39 @@ test_other_objects_leave_it_pending(void)
+    return 1;
+ }
+ 
++/* A thread remembers an object it found not parked until another list
++ * is parked: commands on one list cost one lookup, and a list parked
++ * under a reused id still gets its Reset at its first command. */
++static int
++test_not_parked_is_remembered_until_a_park(void)
++{
++   setup();
++   struct fake *pending = create(D3D12_COMMAND_LIST_TYPE_DIRECT, false, 25);
++   struct fake *a = create(D3D12_COMMAND_LIST_TYPE_DIRECT, false, 26);
++   EXPECT(pending && a);
++   const uint32_t draw = CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                             NPT_METHOD_ID3D12GraphicsCommandList_DrawInstanced);
++   for (int i = 0; i < 3; i++)
++      npt_lazy_list_before_command(ctx, draw, 26);
++   EXPECT(a->resets == 1);
++   EXPECT(close_list(a, 26) == 0);
++   npt_context_release_object(ctx, 26);
++   /* A new list under the same id, parked: its first command Resets it,
++    * though id 26 was the last this thread found not parked. */
++   struct fake *b = create(D3D12_COMMAND_LIST_TYPE_DIRECT, false, 26);
++   EXPECT(b && b != a);
++   EXPECT(b->resets == 0);
++   npt_lazy_list_before_command(ctx, draw, 26);
++   EXPECT(b->resets == 1);
++   EXPECT(pending->resets == 0);
++   npt_lazy_list_before_command(ctx, draw, 25);
++   EXPECT(pending->resets == 1);
++   npt_context_release_object(ctx, 25);
++   npt_context_release_object(ctx, 26);
++   teardown();
++   return 1;
++}
++
+ static int
+ test_release_runs_the_reset_first(void)
+ {
+@@ -365,6 +398,7 @@ main(void)
+    RUN_TEST(test_create_then_close_never_resets);
+    RUN_TEST(test_recording_first_runs_the_reset);
+    RUN_TEST(test_other_objects_leave_it_pending);
++   RUN_TEST(test_not_parked_is_remembered_until_a_park);
+    RUN_TEST(test_release_runs_the_reset_first);
+    RUN_TEST(test_execute_opens_every_pending_list);
+    RUN_TEST(test_bundles_are_created_open);
+diff --git a/tests/test_neptune_ring_exec.c b/tests/test_neptune_ring_exec.c
+index 2446ca99..eb0af7d4 100644
+--- a/tests/test_neptune_ring_exec.c
++++ b/tests/test_neptune_ring_exec.c
+@@ -1059,6 +1059,54 @@ test_parked_list_opened_by_execute(void)
+    return 1;
+ }
+ 
++/* With publish_bytes set, the done position trails the executor by less
++ * than that between publishes, exactly while a peer waits on the ring,
++ * and not at all once the queue runs empty. */
++static int
++test_done_published_in_batches(void)
++{
++   EXPECT(setup());
++   the_ring->publish_bytes = 1024;
++   uint8_t buf[64];
++   for (int pass = 0; pass < 2; pass++) {
++      if (pass)
++         atomic_store(&the_ring->peer_waiters, 1);
++      uint32_t pos = npt_ring_load_done(the_ring);
++      struct fake *held = &objects[pass];
++      npt_context_register_object(ctx, 100 + pass, held, NPT_OBJECT_TYPE_IUNKNOWN);
++      atomic_store(&held->hold, true);
++      uint32_t held_at = 0;
++      for (int i = 0; i < 400; i++) {
++         uint32_t n;
++         if (i == 300) {
++            held_at = pos;
++            n = release_cmd(buf, 100 + pass, 0);
++         } else {
++            n = release_cmd(buf, 0, 1);
++         }
++         pos += n;
++         EXPECT(npt_ring_exec_push(the_ring->exec, buf, n, pos));
++      }
++      /* The executor reaches the held release. */
++      for (int i = 0; i < 20000 && npt_ring_load_done(the_ring) + 1024 < held_at; i++)
++         thrd_yield();
++      for (int i = 0; i < 2000; i++)
++         thrd_yield();
++      const uint32_t done = npt_ring_load_done(the_ring);
++      EXPECT(done <= held_at);
++      EXPECT(held_at - done < 1024);
++      if (pass)
++         EXPECT(done == held_at);
++      atomic_store(&held->hold, false);
++      npt_ring_exec_drain(the_ring->exec);
++      EXPECT(npt_ring_load_done(the_ring) == pos);
++      EXPECT(npt_ring_exec_idle(the_ring->exec));
++   }
++   atomic_store(&the_ring->peer_waiters, 0);
++   teardown();
++   return 1;
++}
++
+ int
+ main(void)
+ {
+@@ -1078,6 +1126,7 @@ main(void)
+    RUN_TEST(test_release_keeps_binding_new_list_rebinds);
+    RUN_TEST(test_parked_list_named_first);
+    RUN_TEST(test_parked_list_opened_by_execute);
++   RUN_TEST(test_done_published_in_batches);
+    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
+    return tests_failed ? 1 : 0;
+ }
+-- 
+2.56.1
+

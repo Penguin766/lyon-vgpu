@@ -1,0 +1,906 @@
+From d55069f5f3e3c2e7563b17c0e8815160f2d0c4cc Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Tue, 22 Dec 2026 17:59:17 +0100
+Subject: [PATCH] neptune: create command lists closed and Reset them at first
+ use
+
+The Windows D3D12 runtime creates every command list closed and Resets
+it onto the application's allocator itself; its DDI has no allocator at
+creation. The guest UMD gives the host's CreateCommandList one private
+allocator per list type all the same, and Closes the new list at once.
+That allocator is never Reset, so in vkd3d-proton every list left it an
+empty, never-submitted command buffer for good: a fresh command buffer
+and about 110 KiB of VRAM a list, some 60 us of the reply the guest
+waits for, and memory that grows for as long as the program runs. AMD's
+FidelityFX FSR sample, which creates a list per render module per frame,
+grew its render server's VRAM by 3 GB in 40 seconds (2.7 to 5.7 GB) and
+its resident memory by 25 MB a second.
+
+CreateCommandList is CreateCommandList1 then Reset, so the
+ID3D12Device::CreateCommandList override creates the list closed and
+parks the Reset (allocator and initial state, with refs). The next thing
+done to the list decides: a Close leaves it closed and costs nothing;
+any other command on it, ExecuteCommandLists, or the release of one of
+its ids runs the parked Reset first, so the backend sees the calls it
+would have. A failing Reset now reports at first use instead of in
+CreateCommandList's reply, which only a program creating two open lists
+on one allocator could notice. Bundles are created as before, and a full
+table (64 parked lists) Resets at once. One relaxed load per command
+when nothing is parked. NPT_LAZY_LISTS=0 turns it off.
+
+tests/test_neptune_lazy_list.c drives the override, the pre-command hook
+and the release path with fake COM objects.
+---
+ src/meson.build                          |   1 +
+ src/neptune/npt_context.c                |  28 ++
+ src/neptune/npt_context.h                |  30 ++
+ src/neptune/npt_lazy_list.c              | 295 ++++++++++++++++++
+ src/neptune/npt_overrides.h              |   9 +
+ src/neptune/npt_overrides_d3d12_device.c |   1 +
+ tests/meson.build                        |   1 +
+ tests/test_neptune_lazy_list.c           | 374 +++++++++++++++++++++++
+ 8 files changed, 739 insertions(+)
+ create mode 100644 src/neptune/npt_lazy_list.c
+ create mode 100644 tests/test_neptune_lazy_list.c
+
+diff --git a/src/meson.build b/src/meson.build
+index d79cf2ba..a090313d 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -127,6 +127,7 @@ neptune_sources = [
+    'neptune/npt_overrides_toplevel.c',
+    'neptune/npt_overrides_shared_handle.c',
+    'neptune/npt_overrides_d3d12_device.c',
++   'neptune/npt_lazy_list.c',
+    'neptune/npt_overrides_d3d12_pipeline.c',
+    'neptune/npt_overrides_d3d12_fence.c',
+ ]
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index eec0f737..d8d8d2b0 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -156,6 +156,8 @@ npt_context_init_dispatch(struct npt_context *ctx)
+    d->id3d12commandqueue_dispatch_overrides =
+       &npt_id3d12commandqueue_overrides;
+    d->id3d12fence_dispatch_overrides = &npt_id3d12fence_overrides;
++   d->id3d12graphicscommandlist_dispatch_overrides =
++      &npt_id3d12graphicscommandlist_overrides;
+ }
+ 
+ /* `id` is the guest-minted handle; `host_ptr` the host-library pointer
+@@ -881,12 +883,33 @@ npt_context_lookup_object(struct npt_context *ctx,
+    return obj;
+ }
+ 
++void *
++npt_context_identity_of_id(struct npt_context *ctx, uint64_t id)
++{
++   void *identity = NULL;
++   mtx_lock(&ctx->object_mutex);
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
++   if (entry && entry->data) {
++      const struct npt_object *e = entry->data;
++      if (!e->pending)
++         identity = e->identity;
++   }
++   mtx_unlock(&ctx->object_mutex);
++   return identity;
++}
++
+ void
+ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+ {
+    if (!guest_id || !ctx || !ctx->object_table)
+       return;
+ 
++   /* A list whose Reset is still deferred opens before it goes, so the
++    * backend sees the release of the open list it handed out. */
++   if (unlikely(atomic_load_explicit(&ctx->lazy_list_count,
++                                     memory_order_acquire)))
++      npt_lazy_list_before_release(ctx, guest_id);
++
+    /* Permissive: stray RELEASE on an unregistered id (e.g. racing a
+     * host-failed QI) is silent; the guest-side wrapper dtor emits
+     * COM_RELEASE unconditionally. */
+@@ -1291,6 +1314,8 @@ npt_context_destroy(struct npt_context *ctx)
+ 
+    npt_async_create_fini(ctx);
+ 
++   npt_lazy_list_fini(ctx);
++
+    /* Guests are expected to release every COM object before context
+     * teardown.  Free any straggler entries to plug a guest leak. */
+    hash_table_foreach(ctx->object_table, entry) {
+@@ -1578,6 +1603,9 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
+       /* A matched transport handler may still set fatal; the common
+        * tail check catches that. */
+    } else {
++      if (unlikely(atomic_load_explicit(&ctx->lazy_list_count,
++                                        memory_order_acquire)))
++         npt_lazy_list_before_command(ctx, peek.cmd_type, peek.object_id);
+       /* Generated dispatcher reads its own header. */
+       npt_dispatch_command(dispatch);
+       /* Event handles the decode substituted stay pinned for the
+diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
+index 1bd34007..1df0079c 100644
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -86,6 +86,16 @@ struct npt_resource {
+    bool zombie;
+ };
+ 
++#define NPT_LAZY_LIST_MAX 64
++
++struct npt_lazy_list {
++   void *list;          /* as CreateCommandList returned it (riid) */
++   void *gfx;           /* ID3D12GraphicsCommandList, one ref held */
++   void *identity;      /* its IUnknown */
++   void *allocator;     /* the pending Reset's arguments, refs held */
++   void *initial_state;
++};
++
+ struct npt_context {
+    uint32_t ctx_id;
+ 
+@@ -160,6 +170,11 @@ struct npt_context {
+    mtx_t object_mutex;
+    struct hash_table *object_table;
+    struct hash_table *identity_table;
++   /* Command lists created closed whose Reset waits for their first use
++    * (npt_lazy_list.c).  Entries under object_mutex; the count is read
++    * without it on every command, so the common case costs one load. */
++   struct npt_lazy_list lazy_lists[NPT_LAZY_LIST_MAX];
++   _Atomic uint32_t lazy_list_count;
+    /* Ring threads blocked in a lookup on an id another ring has yet to
+     * register; registration broadcasts when nonzero.  Both under
+     * object_mutex. */
+@@ -509,6 +524,21 @@ npt_context_lookup_object(struct npt_context *ctx,
+                           uint64_t id,
+                           npt_object_type expected);
+ 
++/* The object (its IUnknown) a guest id is registered for, or NULL for an
++ * unknown, failed or still pending id. */
++void *
++npt_context_identity_of_id(struct npt_context *ctx, uint64_t id);
++
++/* npt_lazy_list.c: run a command list's deferred Reset before a command
++ * or the release that needs it open; drop the table at teardown. */
++void
++npt_lazy_list_before_command(struct npt_context *ctx, uint32_t cmd_type,
++                             uint64_t object_id);
++void
++npt_lazy_list_before_release(struct npt_context *ctx, uint64_t guest_id);
++void
++npt_lazy_list_fini(struct npt_context *ctx);
++
+ /* COM_RELEASE coordination: drop one registration of the id and the
+  * host-library ref it holds via IUnknown::Release; on the last one also
+  * drop the feedback entry (if any) and unmap the object_table entry
+diff --git a/src/neptune/npt_lazy_list.c b/src/neptune/npt_lazy_list.c
+new file mode 100644
+index 00000000..76dd498c
+--- /dev/null
++++ b/src/neptune/npt_lazy_list.c
+@@ -0,0 +1,295 @@
++/*
++ * Copyright 2026 lyon-vgpu
++ * SPDX-License-Identifier: MIT
++ *
++ * Command lists created closed, their Reset deferred to first use.
++ *
++ * The Windows D3D12 runtime creates every command list closed (its DDI has
++ * no allocator at creation) and Resets it onto the application's allocator
++ * itself.  The guest UMD has to give the host's CreateCommandList an
++ * allocator all the same, so it passes one private allocator per list type
++ * and Closes the new list at once.  That allocator is never Reset, so each
++ * list leaves it an empty, never-submitted command buffer for good: in
++ * vkd3d-proton with RADV a fresh command buffer and some 100 KiB of VRAM a
++ * list, about 60 us of the reply the guest waits for, and memory that grows
++ * as long as the program runs (90 MB/s in an AMD Cauldron sample, which
++ * creates a list per render module per frame).
++ *
++ * CreateCommandList is CreateCommandList1 (created closed, no allocator)
++ * then Reset(allocator, initial state), so the override creates the list
++ * closed and keeps the Reset pending.  The next command on the list decides:
++ * a Close leaves it closed and costs nothing; anything else -- a recording
++ * call, a Reset, ExecuteCommandLists, the last COM_RELEASE -- runs the
++ * pending Reset first, so the backend sees exactly the calls it would have.
++ * The one difference is when a failing Reset reports: at first use rather
++ * than in CreateCommandList's reply, which only a program that creates two
++ * open lists on one allocator would notice.
++ *
++ * NPT_LAZY_LISTS=0 turns this off.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "npt_common.h"
++#include "npt_context.h"
++#include "npt_overrides.h"
++
++#include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_host_id3d12device.h"
++#include "neptune-protocol/npt_protocol_host_id3d12graphicscommandlist.h"
++
++#define NPT_LAZY_CMD(iface, method) \
++   ((0xFFu << 24) | ((uint32_t)(iface) << 8) | (uint32_t)(method))
++
++static const uint32_t npt_lazy_close_cmd =
++   NPT_LAZY_CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                NPT_METHOD_ID3D12GraphicsCommandList_Close);
++static const uint32_t npt_lazy_execute_cmd =
++   NPT_LAZY_CMD(NPT_IFACE_ID_ID3D12CommandQueue,
++                NPT_METHOD_ID3D12CommandQueue_ExecuteCommandLists);
++
++static bool
++npt_lazy_lists_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *v = getenv("NPT_LAZY_LISTS");
++      enabled = !(v && v[0] == '0');
++   }
++   return enabled;
++}
++
++static void *
++npt_lazy_identity_of(void *obj)
++{
++   void *unknown = NULL;
++   if (NPT_FAILED(npt_com_query_interface(obj, &NPT_IID_IUnknown, &unknown)) ||
++       !unknown)
++      return obj;
++   npt_com_release(unknown);
++   return unknown;
++}
++
++/* Remove the entry for `obj` (an interface pointer of the list, or its
++ * identity) into *out.  Caller holds object_mutex. */
++static bool
++npt_lazy_take_locked(struct npt_context *ctx, const void *obj,
++                     const void *identity, struct npt_lazy_list *out)
++{
++   for (uint32_t i = 0; i < NPT_LAZY_LIST_MAX; i++) {
++      struct npt_lazy_list *e = &ctx->lazy_lists[i];
++      if (!e->list)
++         continue;
++      if ((obj && (e->list == obj || e->gfx == obj)) ||
++          (identity && e->identity == identity)) {
++         *out = *e;
++         memset(e, 0, sizeof(*e));
++         atomic_fetch_sub_explicit(&ctx->lazy_list_count, 1,
++                                   memory_order_release);
++         return true;
++      }
++   }
++   return false;
++}
++
++static void
++npt_lazy_drop(struct npt_lazy_list *e)
++{
++   npt_com_release(e->gfx);
++   npt_com_release(e->allocator);
++   if (e->initial_state)
++      npt_com_release(e->initial_state);
++}
++
++/* Run the pending Reset; the entry is already out of the table. */
++static void
++npt_lazy_materialize(struct npt_lazy_list *e)
++{
++   PFN_ID3D12GraphicsCommandList_Reset reset =
++      NPT_COM_VTBL_FUNC(PFN_ID3D12GraphicsCommandList_Reset,
++                        npt_com_vtable(e->gfx),
++                        NPT_VTBL_ID3D12GraphicsCommandList_Reset);
++   HRESULT hr = reset(e->gfx, e->allocator, e->initial_state);
++   if (NPT_FAILED(hr))
++      npt_log("lazy command list %p: the deferred Reset failed (0x%08x)",
++              e->gfx, (unsigned)hr);
++   npt_lazy_drop(e);
++}
++
++static HRESULT
++npt_lazy_create_original(struct npt_command_ID3D12Device_CreateCommandList *args,
++                         PFN_ID3D12Device_CreateCommandList original)
++{
++   return original(args->_self, args->nodeMask, args->type,
++                   args->pCommandAllocator, args->pInitialState, args->riid,
++                   args->ppCommandList);
++}
++
++HRESULT
++npt_override_ID3D12Device_CreateCommandList(
++   struct npt_dispatch_context *dispatch,
++   struct npt_command_ID3D12Device_CreateCommandList *args,
++   PFN_ID3D12Device_CreateCommandList original)
++{
++   struct npt_context *ctx = dispatch->data;
++
++   if (!npt_lazy_lists_enabled() || !args->ppCommandList ||
++       !args->pCommandAllocator || !args->riid ||
++       args->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
++      return npt_lazy_create_original(args, original);
++
++   void *dev4 = NULL;
++   if (NPT_FAILED(npt_com_query_interface(args->_self, &NPT_IID_ID3D12Device4,
++                                          &dev4)) || !dev4)
++      return npt_lazy_create_original(args, original);
++   PFN_ID3D12Device4_CreateCommandList1 create1 =
++      NPT_COM_VTBL_FUNC(PFN_ID3D12Device4_CreateCommandList1,
++                        npt_com_vtable(dev4),
++                        NPT_VTBL_ID3D12Device4_CreateCommandList1);
++   void *list = NULL;
++   HRESULT hr = create1(dev4, args->nodeMask, args->type,
++                        D3D12_COMMAND_LIST_FLAG_NONE, args->riid, &list);
++   npt_com_release(dev4);
++   if (NPT_FAILED(hr) || !list)
++      return npt_lazy_create_original(args, original);
++
++   void *gfx = NULL;
++   if (NPT_FAILED(npt_com_query_interface(list, &NPT_IID_ID3D12GraphicsCommandList,
++                                          &gfx)) || !gfx) {
++      npt_com_release(list);
++      return npt_lazy_create_original(args, original);
++   }
++
++   struct npt_lazy_list e = {
++      .list = list,
++      .gfx = gfx,
++      .identity = npt_lazy_identity_of(list),
++      .allocator = args->pCommandAllocator,
++      .initial_state = args->pInitialState,
++   };
++   npt_com_add_ref(e.allocator);
++   if (e.initial_state)
++      npt_com_add_ref(e.initial_state);
++
++   bool parked = false;
++   mtx_lock(&ctx->object_mutex);
++   for (uint32_t i = 0; i < NPT_LAZY_LIST_MAX; i++) {
++      if (!ctx->lazy_lists[i].list) {
++         ctx->lazy_lists[i] = e;
++         atomic_fetch_add_explicit(&ctx->lazy_list_count, 1,
++                                   memory_order_release);
++         parked = true;
++         break;
++      }
++   }
++   mtx_unlock(&ctx->object_mutex);
++
++   if (!parked) {
++      /* Table full: Reset now, as CreateCommandList would have. */
++      PFN_ID3D12GraphicsCommandList_Reset reset =
++         NPT_COM_VTBL_FUNC(PFN_ID3D12GraphicsCommandList_Reset,
++                           npt_com_vtable(gfx),
++                           NPT_VTBL_ID3D12GraphicsCommandList_Reset);
++      hr = reset(gfx, e.allocator, e.initial_state);
++      npt_lazy_drop(&e);
++      if (NPT_FAILED(hr)) {
++         npt_com_release(list);
++         *args->ppCommandList = NULL;
++         return hr;
++      }
++   }
++
++   *args->ppCommandList = list;
++   return NPT_S_OK;
++}
++
++static HRESULT
++npt_override_ID3D12GraphicsCommandList_Close(
++   struct npt_dispatch_context *dispatch,
++   struct npt_command_ID3D12GraphicsCommandList_Close *args,
++   PFN_ID3D12GraphicsCommandList_Close original)
++{
++   struct npt_context *ctx = dispatch->data;
++
++   if (atomic_load_explicit(&ctx->lazy_list_count, memory_order_acquire)) {
++      void *identity = npt_lazy_identity_of(args->_self);
++      struct npt_lazy_list e;
++      mtx_lock(&ctx->object_mutex);
++      bool lazy = npt_lazy_take_locked(ctx, args->_self, identity, &e);
++      mtx_unlock(&ctx->object_mutex);
++      if (lazy) {
++         /* Created closed and never reset: already what Close makes it. */
++         npt_lazy_drop(&e);
++         return NPT_S_OK;
++      }
++   }
++   return original(args->_self);
++}
++
++struct npt_dispatch_id3d12graphicscommandlist_overrides
++   npt_id3d12graphicscommandlist_overrides = {
++   .Close = npt_override_ID3D12GraphicsCommandList_Close,
++};
++
++static void
++npt_lazy_materialize_identity(struct npt_context *ctx, void *identity)
++{
++   if (!identity)
++      return;
++   struct npt_lazy_list e;
++   mtx_lock(&ctx->object_mutex);
++   bool lazy = npt_lazy_take_locked(ctx, NULL, identity, &e);
++   mtx_unlock(&ctx->object_mutex);
++   if (lazy)
++      npt_lazy_materialize(&e);
++}
++
++void
++npt_lazy_list_before_command(struct npt_context *ctx, uint32_t cmd_type,
++                             uint64_t object_id)
++{
++   if (cmd_type == npt_lazy_close_cmd)
++      return; /* the Close override decides */
++
++   if (cmd_type == npt_lazy_execute_cmd) {
++      /* An open list in ExecuteCommandLists is the program's error;
++       * reproduce it faithfully by opening every pending list. */
++      for (;;) {
++         struct npt_lazy_list e;
++         bool lazy = false;
++         mtx_lock(&ctx->object_mutex);
++         for (uint32_t i = 0; i < NPT_LAZY_LIST_MAX && !lazy; i++) {
++            if (ctx->lazy_lists[i].list)
++               lazy = npt_lazy_take_locked(ctx, ctx->lazy_lists[i].list,
++                                           NULL, &e);
++         }
++         mtx_unlock(&ctx->object_mutex);
++         if (!lazy)
++            break;
++         npt_lazy_materialize(&e);
++      }
++      return;
++   }
++
++   npt_lazy_materialize_identity(ctx, npt_context_identity_of_id(ctx, object_id));
++}
++
++void
++npt_lazy_list_before_release(struct npt_context *ctx, uint64_t guest_id)
++{
++   npt_lazy_materialize_identity(ctx, npt_context_identity_of_id(ctx, guest_id));
++}
++
++void
++npt_lazy_list_fini(struct npt_context *ctx)
++{
++   for (uint32_t i = 0; i < NPT_LAZY_LIST_MAX; i++) {
++      struct npt_lazy_list *e = &ctx->lazy_lists[i];
++      if (e->list) {
++         npt_lazy_drop(e);
++         memset(e, 0, sizeof(*e));
++      }
++   }
++   atomic_store_explicit(&ctx->lazy_list_count, 0, memory_order_relaxed);
++}
+diff --git a/src/neptune/npt_overrides.h b/src/neptune/npt_overrides.h
+index 9f2809f2..0124a083 100644
+--- a/src/neptune/npt_overrides.h
++++ b/src/neptune/npt_overrides.h
+@@ -25,6 +25,15 @@ extern struct npt_dispatch_id3d11fence_overrides npt_id3d11fence_overrides;
+  * repack (npt_overrides_d3d12_device.c). */
+ extern struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides;
+ 
++/* Command lists created closed, Reset at first use (npt_lazy_list.c). */
++HRESULT
++npt_override_ID3D12Device_CreateCommandList(
++   struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device_CreateCommandList *args,
++   PFN_ID3D12Device_CreateCommandList original);
++extern struct npt_dispatch_id3d12graphicscommandlist_overrides
++   npt_id3d12graphicscommandlist_overrides;
++
+ /* Pipeline-state Creates run off the ring thread
+  * (npt_overrides_d3d12_pipeline.c). */
+ extern struct npt_dispatch_id3d12device2_overrides npt_id3d12device2_overrides;
+diff --git a/src/neptune/npt_overrides_d3d12_device.c b/src/neptune/npt_overrides_d3d12_device.c
+index d8fba93b..91c7060f 100644
+--- a/src/neptune/npt_overrides_d3d12_device.c
++++ b/src/neptune/npt_overrides_d3d12_device.c
+@@ -108,6 +108,7 @@ struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides = {
+    .OpenSharedHandle = reject_ID3D12Device_OpenSharedHandle,
+    .OpenSharedHandleByName = reject_ID3D12Device_OpenSharedHandleByName,
+    .CheckFeatureSupport = npt_override_ID3D12Device_CheckFeatureSupport,
++   .CreateCommandList = npt_override_ID3D12Device_CreateCommandList,
+    .CreateGraphicsPipelineState =
+       npt_override_ID3D12Device_CreateGraphicsPipelineState,
+    .CreateComputePipelineState =
+diff --git a/tests/meson.build b/tests/meson.build
+index 8e0a2839..01c1bc31 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -128,6 +128,7 @@ if with_neptune
+    neptune_tests = [
+       ['test_neptune_init', 'test_neptune_init.c'],
+       ['test_neptune_async_create', 'test_neptune_async_create.c'],
++      ['test_neptune_lazy_list', 'test_neptune_lazy_list.c'],
+    ]
+ 
+    # Neptune init forks the render server, so point at the in-tree
+diff --git a/tests/test_neptune_lazy_list.c b/tests/test_neptune_lazy_list.c
+new file mode 100644
+index 00000000..12e80c18
+--- /dev/null
++++ b/tests/test_neptune_lazy_list.c
+@@ -0,0 +1,374 @@
++/*
++ * Copyright 2026 lyon-vgpu
++ * SPDX-License-Identifier: MIT
++ *
++ * npt_lazy_list.c: CreateCommandList creates the list closed and defers
++ * its Reset; a Close as the next command leaves it so, anything else runs
++ * the Reset first.  Fake COM objects stand in for the backend.
++ */
++
++#include "config.h"
++
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "neptune/npt_context.h"
++#include "neptune/npt_overrides.h"
++#include "neptune/neptune-protocol/npt_protocol_defs.h"
++#include "neptune/neptune-protocol/npt_protocol_host_id3d12device.h"
++#include "neptune/neptune-protocol/npt_protocol_host_id3d12graphicscommandlist.h"
++
++static int tests_run = 0;
++static int tests_failed = 0;
++
++#define RUN_TEST(fn)                                     \
++   do {                                                  \
++      tests_run++;                                       \
++      printf("  %-50s ", #fn);                           \
++      fflush(stdout);                                    \
++      if (fn()) {                                        \
++         printf("PASS\n");                               \
++      } else {                                           \
++         printf("FAIL\n");                               \
++         tests_failed++;                                 \
++      }                                                  \
++   } while (0)
++
++#define EXPECT(cond)                                     \
++   do {                                                  \
++      if (!(cond)) {                                     \
++         fprintf(stderr, "    EXPECT failed: %s:%d: %s\n", \
++                 __FILE__, __LINE__, #cond);             \
++         return 0;                                       \
++      }                                                  \
++   } while (0)
++
++#define CMD(iface, method) ((0xFFu << 24) | ((uint32_t)(iface) << 8) | (uint32_t)(method))
++
++/* Every fake answers QueryInterface with itself. */
++struct fake {
++   void *const *vtbl;
++   atomic_int refs;
++   int resets;              /* lists: Reset calls */
++   void *reset_allocator;   /* lists: the last Reset's arguments */
++   void *reset_state;
++   int resets_at_release;   /* lists: Reset calls when the refs reached 0 */
++};
++
++static HRESULT NPT_STDMETHODCALLTYPE
++fake_qi(void *self, const GUID *riid, void **out)
++{
++   (void)riid;
++   atomic_fetch_add(&((struct fake *)self)->refs, 1);
++   *out = self;
++   return 0;
++}
++
++static uint32_t NPT_STDMETHODCALLTYPE
++fake_add_ref(void *self)
++{
++   return atomic_fetch_add(&((struct fake *)self)->refs, 1) + 1;
++}
++
++static uint32_t NPT_STDMETHODCALLTYPE
++fake_release(void *self)
++{
++   struct fake *f = self;
++   int left = atomic_fetch_sub(&f->refs, 1) - 1;
++   if (!left)
++      f->resets_at_release = f->resets;
++   return left;
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++list_reset(void *self, ID3D12CommandAllocator *allocator, ID3D12PipelineState *state)
++{
++   struct fake *f = self;
++   f->resets++;
++   f->reset_allocator = allocator;
++   f->reset_state = state;
++   return 0;
++}
++
++static void *list_vtbl[NPT_VTBL_ID3D12GraphicsCommandList_Reset + 1];
++static void *plain_vtbl[3];
++static void *device_vtbl[NPT_VTBL_ID3D12Device4_CreateCommandList1 + 1];
++
++#define MAX_LISTS 80
++static struct fake lists[MAX_LISTS];
++static int lists_made;
++static int originals_created;
++static int originals_closed;
++
++static HRESULT NPT_STDMETHODCALLTYPE
++device_create1(void *self, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
++               D3D12_COMMAND_LIST_FLAGS flags, const IID *riid, void **out)
++{
++   (void)self; (void)node_mask; (void)type; (void)flags; (void)riid;
++   struct fake *l = &lists[lists_made++];
++   memset(l, 0, sizeof(*l));
++   l->vtbl = (void *const *)list_vtbl;
++   atomic_init(&l->refs, 1);
++   *out = l;
++   return 0;
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++original_create(void *self, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
++                ID3D12CommandAllocator *allocator, ID3D12PipelineState *state,
++                const IID *riid, void **out)
++{
++   originals_created++;
++   HRESULT hr = device_create1(self, node_mask, type, 0, riid, out);
++   list_reset(*out, allocator, state);
++   return hr;
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++original_close(void *self)
++{
++   (void)self;
++   originals_closed++;
++   return 0;
++}
++
++static struct fake device, allocator, state;
++
++static void
++fakes_init(void)
++{
++   list_vtbl[0] = plain_vtbl[0] = device_vtbl[0] = (void *)fake_qi;
++   list_vtbl[1] = plain_vtbl[1] = device_vtbl[1] = (void *)fake_add_ref;
++   list_vtbl[2] = plain_vtbl[2] = device_vtbl[2] = (void *)fake_release;
++   list_vtbl[NPT_VTBL_ID3D12GraphicsCommandList_Reset] = (void *)list_reset;
++   device_vtbl[NPT_VTBL_ID3D12Device4_CreateCommandList1] = (void *)device_create1;
++
++   memset(&device, 0, sizeof(device));
++   device.vtbl = (void *const *)device_vtbl;
++   atomic_init(&device.refs, 1);
++   memset(&allocator, 0, sizeof(allocator));
++   allocator.vtbl = (void *const *)plain_vtbl;
++   atomic_init(&allocator.refs, 1);
++   memset(&state, 0, sizeof(state));
++   state.vtbl = (void *const *)plain_vtbl;
++   atomic_init(&state.refs, 1);
++   lists_made = originals_created = originals_closed = 0;
++}
++
++static void
++retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
++{
++   (void)ctx_id; (void)ring_idx; (void)fence_id;
++}
++
++static struct npt_context *ctx;
++static struct npt_dispatch_context dispatch;
++
++static void
++setup(void)
++{
++   fakes_init();
++   ctx = npt_context_create(1, retire_fence, 4, "test");
++   memset(&dispatch, 0, sizeof(dispatch));
++   dispatch.data = ctx;
++}
++
++static void
++teardown(void)
++{
++   npt_context_destroy(ctx);
++}
++
++static struct fake *
++create(D3D12_COMMAND_LIST_TYPE type, bool with_state, uint64_t guest_id)
++{
++   struct npt_command_ID3D12Device_CreateCommandList args;
++   void *out = NULL;
++   memset(&args, 0, sizeof(args));
++   args._self = &device;
++   args.type = type;
++   args.pCommandAllocator = (ID3D12CommandAllocator *)&allocator;
++   args.pInitialState = with_state ? (ID3D12PipelineState *)&state : NULL;
++   args.riid = &NPT_IID_ID3D12GraphicsCommandList;
++   args.ppCommandList = &out;
++   if (NPT_FAILED(npt_override_ID3D12Device_CreateCommandList(&dispatch, &args, original_create)))
++      return NULL;
++   if (guest_id)
++      npt_context_register_object(ctx, guest_id, out,
++                                  NPT_OBJECT_TYPE_ID3D12GRAPHICSCOMMANDLIST);
++   return out;
++}
++
++static HRESULT
++close_list(struct fake *l, uint64_t guest_id)
++{
++   npt_lazy_list_before_command(ctx, CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                                         NPT_METHOD_ID3D12GraphicsCommandList_Close),
++                                guest_id);
++   struct npt_command_ID3D12GraphicsCommandList_Close args;
++   memset(&args, 0, sizeof(args));
++   args._self = l;
++   return npt_id3d12graphicscommandlist_overrides.Close(&dispatch, &args, original_close);
++}
++
++static int
++test_create_then_close_never_resets(void)
++{
++   setup();
++   struct fake *l = create(D3D12_COMMAND_LIST_TYPE_DIRECT, true, 20);
++   EXPECT(l);
++   EXPECT(originals_created == 0);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 1);
++   EXPECT(atomic_load(&allocator.refs) == 2);
++   EXPECT(atomic_load(&state.refs) == 2);
++
++   EXPECT(close_list(l, 20) == 0);
++   EXPECT(originals_closed == 0);
++   EXPECT(l->resets == 0);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 0);
++   EXPECT(atomic_load(&allocator.refs) == 1);
++   EXPECT(atomic_load(&state.refs) == 1);
++
++   /* Later Reset/record/Close go straight through. */
++   npt_lazy_list_before_command(ctx, CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                                         NPT_METHOD_ID3D12GraphicsCommandList_Reset), 20);
++   EXPECT(l->resets == 0);
++   EXPECT(close_list(l, 20) == 0);
++   EXPECT(originals_closed == 1);
++
++   /* The registration owns the ref CreateCommandList returned. */
++   npt_context_release_object(ctx, 20);
++   EXPECT(atomic_load(&l->refs) == 0);
++   teardown();
++   return 1;
++}
++
++static int
++test_recording_first_runs_the_reset(void)
++{
++   setup();
++   struct fake *l = create(D3D12_COMMAND_LIST_TYPE_DIRECT, true, 21);
++   EXPECT(l);
++   npt_lazy_list_before_command(ctx, CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                                         NPT_METHOD_ID3D12GraphicsCommandList_DrawInstanced), 21);
++   EXPECT(l->resets == 1);
++   EXPECT(l->reset_allocator == &allocator);
++   EXPECT(l->reset_state == &state);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 0);
++   EXPECT(atomic_load(&allocator.refs) == 1);
++
++   EXPECT(close_list(l, 21) == 0);
++   EXPECT(originals_closed == 1);
++   EXPECT(l->resets == 1);
++   npt_context_release_object(ctx, 21);
++   teardown();
++   return 1;
++}
++
++static int
++test_other_objects_leave_it_pending(void)
++{
++   setup();
++   struct fake *l = create(D3D12_COMMAND_LIST_TYPE_COMPUTE, false, 22);
++   struct fake *other = create(D3D12_COMMAND_LIST_TYPE_COMPUTE, false, 23);
++   EXPECT(l && other);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 2);
++   /* A command on the other list, and one on an unknown id. */
++   npt_lazy_list_before_command(ctx, CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                                         NPT_METHOD_ID3D12GraphicsCommandList_Dispatch), 23);
++   npt_lazy_list_before_command(ctx, CMD(NPT_IFACE_ID_ID3D12GraphicsCommandList,
++                                         NPT_METHOD_ID3D12GraphicsCommandList_Dispatch), 999);
++   EXPECT(other->resets == 1);
++   EXPECT(l->resets == 0);
++   EXPECT(l->reset_state == NULL);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 1);
++   EXPECT(close_list(l, 22) == 0);
++   EXPECT(l->resets == 0);
++   npt_context_release_object(ctx, 22);
++   npt_context_release_object(ctx, 23);
++   teardown();
++   return 1;
++}
++
++static int
++test_release_runs_the_reset_first(void)
++{
++   setup();
++   struct fake *l = create(D3D12_COMMAND_LIST_TYPE_DIRECT, false, 24);
++   EXPECT(l);
++   EXPECT(atomic_load(&l->refs) == 2); /* the registration's and the table's */
++   npt_context_release_object(ctx, 24);
++   EXPECT(l->resets == 1);
++   EXPECT(l->resets_at_release == 1);
++   EXPECT(atomic_load(&l->refs) == 0);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 0);
++   EXPECT(atomic_load(&allocator.refs) == 1);
++   teardown();
++   return 1;
++}
++
++static int
++test_execute_opens_every_pending_list(void)
++{
++   setup();
++   struct fake *a = create(D3D12_COMMAND_LIST_TYPE_DIRECT, false, 25);
++   struct fake *b = create(D3D12_COMMAND_LIST_TYPE_COPY, false, 26);
++   EXPECT(a && b);
++   npt_lazy_list_before_command(ctx, CMD(NPT_IFACE_ID_ID3D12CommandQueue,
++                                         NPT_METHOD_ID3D12CommandQueue_ExecuteCommandLists), 900);
++   EXPECT(a->resets == 1 && b->resets == 1);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 0);
++   npt_context_release_object(ctx, 25);
++   npt_context_release_object(ctx, 26);
++   teardown();
++   return 1;
++}
++
++static int
++test_bundles_are_created_open(void)
++{
++   setup();
++   struct fake *l = create(D3D12_COMMAND_LIST_TYPE_BUNDLE, false, 27);
++   EXPECT(l);
++   EXPECT(originals_created == 1);
++   EXPECT(l->resets == 1);
++   EXPECT(atomic_load(&ctx->lazy_list_count) == 0);
++   npt_context_release_object(ctx, 27);
++   teardown();
++   return 1;
++}
++
++static int
++test_full_table_resets_at_once(void)
++{
++   setup();
++   for (int i = 0; i < NPT_LAZY_LIST_MAX; i++)
++      EXPECT(create(D3D12_COMMAND_LIST_TYPE_DIRECT, false, 100 + i));
++   EXPECT(atomic_load(&ctx->lazy_list_count) == NPT_LAZY_LIST_MAX);
++   struct fake *extra = create(D3D12_COMMAND_LIST_TYPE_DIRECT, false, 300);
++   EXPECT(extra);
++   EXPECT(extra->resets == 1);
++   EXPECT(lists[0].resets == 0);
++   EXPECT(atomic_load(&allocator.refs) == 1 + NPT_LAZY_LIST_MAX);
++   /* Teardown drops the table's refs. */
++   teardown();
++   EXPECT(atomic_load(&allocator.refs) == 1);
++   return 1;
++}
++
++int
++main(void)
++{
++   printf("Neptune lazy command list tests:\n");
++   RUN_TEST(test_create_then_close_never_resets);
++   RUN_TEST(test_recording_first_runs_the_reset);
++   RUN_TEST(test_other_objects_leave_it_pending);
++   RUN_TEST(test_release_runs_the_reset_first);
++   RUN_TEST(test_execute_opens_every_pending_list);
++   RUN_TEST(test_bundles_are_created_open);
++   RUN_TEST(test_full_table_resets_at_once);
++   printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
++   return tests_failed ? 1 : 0;
++}
+-- 
+2.56.1
+

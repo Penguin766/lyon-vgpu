@@ -1,0 +1,4 @@
+target/
+# vkd3d-proton writes its pipeline cache to the working folder of a
+# program run from here
+vkd3d-proton.cache

@@ -1,0 +1,67 @@
+From 7ac5f5c2c3a93372eca724c67c03e20afa95c681 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Mon, 21 Dec 2026 00:41:22 +0100
+Subject: [PATCH 17/18] ui/dbus: take relative and absolute pointer input from
+ any device
+
+Mouse.RelMotion was refused whenever the console's pointer is absolute,
+and Mouse.SetAbsPosition whenever it is relative. The console's pointer
+is the device the guest polled last, so a VM with a USB tablet for the
+desktop and a USB mouse for games flips between the two at each boot,
+and a D-Bus client loses one of them. QEMU routes each event to the
+first handler that takes its kind (as input-send-event does): let both
+through; they are dropped if no such device exists.
+
+(cherry picked from commit e65f8fdf54271d67485d1b286d71009dd3e4ec13)
+---
+ ui/dbus-console.c | 27 +++++++++++----------------
+ 1 file changed, 11 insertions(+), 16 deletions(-)
+
+diff --git a/ui/dbus-console.c b/ui/dbus-console.c
+index 947c3b3a545..f582c6272a3 100644
+--- a/ui/dbus-console.c
++++ b/ui/dbus-console.c
+@@ -390,14 +390,12 @@ dbus_mouse_rel_motion(DBusDisplayConsole *ddc,
+ {
+     trace_dbus_mouse_rel_motion(dx, dy);
+ 
+-    if (qemu_input_is_absolute(ddc->dcl.con)) {
+-        g_dbus_method_invocation_return_error(
+-            invocation, DBUS_DISPLAY_ERROR,
+-            DBUS_DISPLAY_ERROR_INVALID,
+-            "Mouse is not relative");
+-        return DBUS_METHOD_INVOCATION_HANDLED;
+-    }
+-
++    /*
++     * Relative motion goes to the first input handler that takes it (a USB
++     * or PS/2 mouse) even while a tablet is the absolute pointer: a client
++     * hands a game in the guest the mouse's motion while the desktop keeps
++     * the tablet. With no relative device the events are dropped.
++     */
+     qemu_input_queue_rel(ddc->dcl.con, INPUT_AXIS_X, dx);
+     qemu_input_queue_rel(ddc->dcl.con, INPUT_AXIS_Y, dy);
+     qemu_input_event_sync();
+@@ -457,14 +455,11 @@ dbus_mouse_set_pos(DBusDisplayConsole *ddc,
+ 
+     trace_dbus_mouse_set_pos(x, y);
+ 
+-    if (!qemu_input_is_absolute(ddc->dcl.con)) {
+-        g_dbus_method_invocation_return_error(
+-            invocation, DBUS_DISPLAY_ERROR,
+-            DBUS_DISPLAY_ERROR_INVALID,
+-            "Mouse is not absolute");
+-        return DBUS_METHOD_INVOCATION_HANDLED;
+-    }
+-
++    /*
++     * Likewise, absolute positions go to the first handler that takes them
++     * (the tablet) whichever pointer the guest polled last: with a mouse
++     * beside the tablet, the mouse is often the "current" one.
++     */
+     width = qemu_console_get_width(ddc->dcl.con, 0);
+     height = qemu_console_get_height(ddc->dcl.con, 0);
+     if (x >= width || y >= height) {
+-- 
+2.56.1
+

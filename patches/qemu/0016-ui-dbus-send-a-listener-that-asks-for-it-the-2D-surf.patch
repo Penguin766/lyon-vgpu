@@ -1,0 +1,78 @@
+From fb0d6d5678a1a952e710589c3cfe7b9ab4b5c723 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Mon, 21 Dec 2026 00:22:44 +0100
+Subject: [PATCH 16/18] ui/dbus: send a listener that asks for it the 2D
+ surfaces as memory on GL
+
+On a GL display the D-Bus listener exports the console's 2D surfaces (the
+firmware's and the boot's screens, QEMU's placeholder) as textures, whose
+dmabufs come with no modifier: a Vulkan client cannot import them with
+their real layout. A listener whose Interfaces name
+org.lyonvgpu.Display1.Listener.MemorySurfaces gets them as Scanout and
+Update, as on a display without GL; guest dmabuf scanouts are unchanged.
+
+(cherry picked from commit 2a11914df7fb267d627d4a901444fde5db8ba682)
+---
+ ui/dbus-listener.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
+index 26ed84d7006..b29a66d1402 100644
+--- a/ui/dbus-listener.c
++++ b/ui/dbus-listener.c
+@@ -73,6 +73,12 @@ struct _DBusDisplayListener {
+     enum share_kind ds_share;
+     /* true until a Scanout or ScanoutMap of ds has been sent */
+     bool ds_scanout_pending;
++    /*
++     * The listener takes the console's 2D surfaces as memory (Scanout,
++     * Update) also on a GL display, rather than as exported textures, whose
++     * layout a Vulkan client cannot import without a modifier.
++     */
++    bool memory_surfaces;
+ 
+     bool ds_mapped;
+     bool can_share_map;
+@@ -774,12 +780,19 @@ static void dbus_refresh(DisplayChangeListener *dcl)
+     qemu_console_hw_update(dcl->con);
+ }
+ 
++static void ddl_scanout(DBusDisplayListener *ddl);
++
+ #ifdef CONFIG_OPENGL
+ static void dbus_gl_gfx_update(DisplayChangeListener *dcl,
+                                int x, int y, int w, int h)
+ {
+     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+ 
++    if (ddl->memory_surfaces) {
++        dbus_gfx_update(dcl, x, y, w, h);
++        return;
++    }
++
+ #ifdef CONFIG_PIXMAN
+     pixman_region32_t rect_region;
+     pixman_region32_init_rect(&rect_region, x, y, w, h);
+@@ -896,6 +909,10 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
+ 
+     ddl->ds = new_surface;
+     ddl->ds_share = SHARE_KIND_NONE;
++    if (ddl->ds && ddl->memory_surfaces) {
++        ddl_scanout(ddl);
++        return;
++    }
+     if (ddl->ds) {
+         int width = surface_width(ddl->ds);
+         int height = surface_height(ddl->ds);
+@@ -1301,6 +1318,8 @@ dbus_display_listener_new(const char *bus_name,
+     ddl->conn = conn;
+     ddl->console = console;
+ 
++    ddl->memory_surfaces = dbus_display_listener_implements(
++        ddl, "org.lyonvgpu.Display1.Listener.MemorySurfaces");
+     dbus_display_listener_setup_shared_map(ddl);
+     trace_dbus_can_share_map(ddl->can_share_map);
+     dbus_display_listener_setup_d3d11(ddl);
+-- 
+2.56.1
+

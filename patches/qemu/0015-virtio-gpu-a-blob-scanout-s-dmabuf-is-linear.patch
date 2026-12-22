@@ -1,0 +1,46 @@
+From 4302fb52eb379d674eb7e63fcc6cfe0ac5359d8c Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Mon, 21 Dec 2026 22:55:27 +0100
+Subject: [PATCH 15/18] virtio-gpu: a blob scanout's dmabuf is linear
+
+Since ac70568902 ("ui/egl: use DRM_FORMAT_MOD_INVALID as default
+modifier", QEMU 10.1) the dmabuf of a SET_SCANOUT_BLOB scanout carries
+DRM_FORMAT_MOD_INVALID, where it carried 0 (linear) before.  A blob is
+plain memory, and the guest describes the image in it by offset and
+stride only: the layout is linear by construction.
+
+A D-Bus display client that imports with explicit modifiers, such as
+lyon-view with Vulkan, cannot import a dmabuf whose modifier is invalid,
+so the guest's desktop would go missing.  Mark blob scanouts linear
+again.
+---
+ hw/display/virtio-gpu-udmabuf.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/virtio-gpu-udmabuf.c b/hw/display/virtio-gpu-udmabuf.c
+index 1ddf1dd603b..e9f363ab5c6 100644
+--- a/hw/display/virtio-gpu-udmabuf.c
++++ b/hw/display/virtio-gpu-udmabuf.c
+@@ -177,11 +177,18 @@ virtio_gpu_create_dmabuf(struct virtio_gpu_simple_resource *res,
+         return NULL;
+     }
+ 
++    /*
++     * A blob is plain memory: the guest lays the scanout out in it by
++     * offset and stride alone (SET_SCANOUT_BLOB), which only describes a
++     * linear buffer.  Say so, as QEMU did before 10.1: a display that
++     * imports the dmabuf with explicit modifiers (Vulkan) cannot take
++     * DRM_FORMAT_MOD_INVALID.
++     */
+     return qemu_dmabuf_new(r->width, r->height,
+                            &offset, &fb->stride,
+                            r->x, r->y, fb->width, fb->height,
+                            qemu_pixman_to_drm_format(fb->format),
+-                           DRM_FORMAT_MOD_INVALID, &fd,
++                           DRM_FORMAT_MOD_LINEAR, &fd,
+                            1, true, false);
+ }
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,52 @@
+From ee9c2a42750138309d8c0edff8bea1ba9d42fcab Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Thu, 16 Jul 2026 21:08:37 -0700
+Subject: [PATCH 03/18] virtio-gpu: retire fences immediately when the renderer
+ context is dead
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+virgl_renderer_context_create_fence fails when the proxy render worker
+has died (crashed mid-teardown); the fence was silently dropped, never
+signaled, and the guest GPU scheduler eventually bugchecked
+(VIDEO_TDR_FAILURE) waiting on it.  Respond OK right away instead —
+the cmd is not on fenceq yet at this point, so the response both
+signals the fence and keeps it off the queue.
+
+Assisted-by: Claude:claude-fable-5
+(cherry picked from commit a0f453befd18fd6f87b4837b97cbbd585643cac9)
+---
+ hw/display/virtio-gpu-virgl.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 3eb43d1a38b..6a6727734cd 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -1174,9 +1174,19 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+                                                   cmd->cmd_hdr.ring_idx,
+                                                   cmd->cmd_hdr.fence_id);
+         if (ret) {
+-            qemu_log_mask(LOG_GUEST_ERROR,
+-                          "%s: virgl_renderer_context_create_fence error: %s",
+-                          __func__, strerror(-ret));
++            /*
++             * The renderer context is gone (e.g. its render-server
++             * worker died mid-teardown): this fence can never retire
++             * through the timeline.  Complete it now — the cmd is not
++             * yet on fenceq, so responding here both signals the fence
++             * to the guest and keeps it off the queue.  Leaving it
++             * pending wedges the guest's GPU scheduler (VIDEO_TDR_
++             * FAILURE bugcheck on Windows).
++             */
++            warn_report_once("%s: create_fence failed (%s) for dead ctx %u; "
++                             "retiring its fences immediately",
++                             __func__, strerror(-ret), cmd->cmd_hdr.ctx_id);
++            virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+         }
+         return;
+     }
+-- 
+2.56.1
+

@@ -1,0 +1,273 @@
+From e8855a669fb56fc0a6a0af72e751dae775274259 Mon Sep 17 00:00:00 2001
+From: lyon-vgpu <lyon-vgpu@localhost>
+Date: Mon, 21 Dec 2026 13:52:05 +0100
+Subject: [PATCH] neptune: limit how far a context runs ahead of the GPU
+
+The host answers a context's command submits at once, before the GPU
+has run them, so the guest's own throttle (DXGI's frame latency) never
+holds a game back. A game that renders faster than the host GPU, in
+exclusive fullscreen where DWM doesn't pace it either, queues frames
+until the host library's limits stop it: on an RX 6600 with Unigine
+Superposition at 1080p High, about 1.3 s of frames. Every wait on its
+progress then takes that long; its present fences retired in bursts of
+~120 every 1.3 s, and viogpu3d, which scans a flip out only once its
+fence retires, showed ~3 frames/s while the game rendered ~100.
+
+Count the event-ring fences paired with an arm and not yet retired --
+guest waits on GPU work, one per frame -- and before decoding the next
+ARM_EVENT_FENCE hold the ring thread while NPT_MAX_FRAME_LATENCY of them
+(default 3, DXGI's default; 0 turns the limit off) are in flight. Gate
+waits don't count: their value may be signalled by commands still to
+come. A wait gives up after 100 ms, so a fence that never retires costs
+time, never a hang, and keeps the shmem feedback moving meanwhile.
+---
+ src/neptune/npt_context.h  |  11 ++++
+ src/neptune/npt_dispatch.c |   4 ++
+ src/neptune/npt_event.c    | 100 +++++++++++++++++++++++++++++++++++++
+ src/neptune/npt_event.h    |  11 ++++
+ src/neptune/npt_queue.c    |   8 +++
+ src/neptune/npt_queue.h    |   3 ++
+ 6 files changed, 137 insertions(+)
+
+diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
+index 86b0f00a..1bd34007 100644
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -234,6 +234,17 @@ struct npt_context {
+     * leave the arm to mispair with the ring's next fence. */
+    struct list_head      event_pending_fences;
+ 
++   /* Frame-latency limit (npt_event_latency_*): event-ring fences that
++    * are paired with an arm and not yet retired.  Each is a guest wait
++    * on GPU work this context submitted -- in practice one per frame --
++    * so the count says how far the context runs ahead of the GPU.  The
++    * guest's own throttle never sees that: the host answers its command
++    * submits at once, so without this a GPU-bound game queues frames
++    * until the host library's limits stop it, over a second behind. */
++   mtx_t                 latency_mutex;
++   cnd_t                 latency_cond;
++   uint32_t              latency_inflight;
++
+    /* Per-object shmem slots (queries, fences, ...) the dispatch
+     * thread writes when host state advances, so the guest reads
+     * results locally instead of round-tripping.  See npt_feedback. */
+diff --git a/src/neptune/npt_dispatch.c b/src/neptune/npt_dispatch.c
+index 0ac935f8..b7c60d23 100644
+--- a/src/neptune/npt_dispatch.c
++++ b/src/neptune/npt_dispatch.c
+@@ -303,6 +303,10 @@ npt_dispatch_arm_event_fence(struct npt_context *ctx,
+    if (npt_cs_decoder_get_fatal(dec))
+       return;
+ 
++   /* Each arm is a guest wait on the work decoded so far: hold back
++    * while the context is already that many waits ahead of the GPU. */
++   npt_event_latency_wait(ctx);
++
+    bool ok = npt_event_arm(ctx, cmd.event_token, cmd.ring_idx);
+    if (!ok)
+       npt_event_drain_parked_ring(ctx, cmd.ring_idx);
+diff --git a/src/neptune/npt_event.c b/src/neptune/npt_event.c
+index d10982d6..2e31679e 100644
+--- a/src/neptune/npt_event.c
++++ b/src/neptune/npt_event.c
+@@ -6,14 +6,18 @@
+ #include "npt_event.h"
+ 
+ #include "npt_context.h"
++#include "npt_feedback.h"
++#include "npt_profile.h"
+ #include "npt_library.h"
+ #include "npt_renderer.h"
+ #include "neptune-protocol/npt_protocol_transport.h"
+ 
+ #include "util/hash_table.h"
+ #include "util/list.h"
++#include "util/u_debug.h"
+ 
+ #include <errno.h>
++#include <inttypes.h>
+ #include <fcntl.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -190,6 +194,21 @@ npt_event_init(struct npt_context *ctx)
+       return false;
+    }
+ 
++   if (mtx_init(&ctx->latency_mutex, mtx_plain) != thrd_success) {
++      _mesa_hash_table_destroy(ctx->event_proxies, NULL);
++      ctx->event_proxies = NULL;
++      mtx_destroy(&ctx->event_mutex);
++      return false;
++   }
++   if (cnd_init(&ctx->latency_cond) != thrd_success) {
++      mtx_destroy(&ctx->latency_mutex);
++      _mesa_hash_table_destroy(ctx->event_proxies, NULL);
++      ctx->event_proxies = NULL;
++      mtx_destroy(&ctx->event_mutex);
++      return false;
++   }
++   ctx->latency_inflight = 0;
++
+    list_inithead(&ctx->event_pending_arms);
+    list_inithead(&ctx->event_pending_fences);
+    for (unsigned i = 0; i < ARRAY_SIZE(ctx->gate_ring); i++)
+@@ -262,6 +281,87 @@ npt_event_fini(struct npt_context *ctx)
+ 
+    mtx_unlock(&ctx->event_mutex);
+    mtx_destroy(&ctx->event_mutex);
++
++   /* The sync queues, the only retirers, are gone by now. */
++   cnd_destroy(&ctx->latency_cond);
++   mtx_destroy(&ctx->latency_mutex);
++}
++
++/* ----------------------------------------------------------------- */
++/* frame-latency limit                                                  */
++/* ----------------------------------------------------------------- */
++
++/* How long one wait may hold the ring thread.  Far above a frame's GPU
++ * time at any playable rate, far below the guest's 1 s flip deadline. */
++#define NPT_LATENCY_WAIT_NS     (100ull * 1000 * 1000)
++/* Wake this often while waiting to keep the shmem feedback (queries,
++ * fences the guest reads locally) moving, as the idle ring would. */
++#define NPT_LATENCY_SLICE_NS    (1ull * 1000 * 1000)
++
++static uint32_t
++npt_event_latency_limit(void)
++{
++   static int limit = -1;
++   if (limit < 0) {
++      long v = debug_get_num_option("NPT_MAX_FRAME_LATENCY", 3);
++      limit = v < 0 ? 0 : v > 64 ? 64 : (int)v;
++      npt_log("frame latency: at most %d event fence(s) in flight per "
++              "context%s", limit, limit ? "" : " (off)");
++   }
++   return (uint32_t)limit;
++}
++
++void
++npt_event_latency_add(struct npt_context *ctx)
++{
++   mtx_lock(&ctx->latency_mutex);
++   ctx->latency_inflight++;
++   mtx_unlock(&ctx->latency_mutex);
++}
++
++void
++npt_event_latency_retire(struct npt_context *ctx)
++{
++   mtx_lock(&ctx->latency_mutex);
++   if (ctx->latency_inflight)
++      ctx->latency_inflight--;
++   cnd_broadcast(&ctx->latency_cond);
++   mtx_unlock(&ctx->latency_mutex);
++}
++
++void
++npt_event_latency_wait(struct npt_context *ctx)
++{
++   const uint32_t limit = npt_event_latency_limit();
++   if (!limit)
++      return;
++
++   uint64_t waited_ns = 0;
++   mtx_lock(&ctx->latency_mutex);
++   while (ctx->latency_inflight >= limit &&
++          waited_ns < NPT_LATENCY_WAIT_NS) {
++      const uint64_t t0 = npt_profile_now_ns();
++      npt_cnd_wait_rel_ns(&ctx->latency_cond, &ctx->latency_mutex,
++                          NPT_LATENCY_SLICE_NS);
++      waited_ns += npt_profile_now_ns() - t0;
++      if (ctx->latency_inflight < limit)
++         break;
++      mtx_unlock(&ctx->latency_mutex);
++      npt_feedback_poll_interval(ctx, NPT_FEEDBACK_POLL_INTERVAL_NS);
++      mtx_lock(&ctx->latency_mutex);
++   }
++   const bool timed_out = ctx->latency_inflight >= limit;
++   const uint32_t inflight = ctx->latency_inflight;
++   mtx_unlock(&ctx->latency_mutex);
++
++   if (timed_out) {
++      static int logged;
++      if (logged < 8) {
++         logged++;
++         npt_log("frame latency: %u event fence(s) still in flight after "
++                 "%" PRIu64 " ms; going on", inflight, waited_ns / 1000000);
++      }
++   }
+ }
+ 
+ static struct npt_event_proxy *
+diff --git a/src/neptune/npt_event.h b/src/neptune/npt_event.h
+index 8ab9fcd9..314502b9 100644
+--- a/src/neptune/npt_event.h
++++ b/src/neptune/npt_event.h
+@@ -123,6 +123,17 @@ void npt_d3d12_gate_release(void *fence);
+ bool npt_d3d12_gate_seoc(void *fence, uint64_t value, void *signal_handle);
+ bool npt_d3d12_gate_reached(void *fence, uint64_t value);
+ 
++/* Frame-latency limit.  An event-ring fence paired with its arm counts
++ * as in flight until its sync-queue entry retires (gate waits do not
++ * count: their value may be signalled by commands still to come).
++ * npt_event_latency_wait, called before decoding the next arm, holds
++ * the ring thread while NPT_MAX_FRAME_LATENCY (default 3, 0 = off) are
++ * in flight, bounded per call so a fence that never retires costs time
++ * and never a hang. */
++void npt_event_latency_add(struct npt_context *ctx);
++void npt_event_latency_retire(struct npt_context *ctx);
++void npt_event_latency_wait(struct npt_context *ctx);
++
+ /* Context teardown: retire anything still parked. */
+ void npt_event_drain_parked_fences(struct npt_context *ctx);
+ 
+diff --git a/src/neptune/npt_queue.c b/src/neptune/npt_queue.c
+index 6ff67983..2cdc95c7 100644
+--- a/src/neptune/npt_queue.c
++++ b/src/neptune/npt_queue.c
+@@ -77,6 +77,7 @@ npt_queue_alloc_sync(uint32_t ring_idx,
+    sync->check_fence = paired->check_fence;
+    sync->check_value = paired->check_value;
+    sync->fast_poll = false;
++   sync->latency_counted = false;
+    sync->deadline_ns = npt_profile_now_ns() +
+       (uint64_t)NPT_QUEUE_DEVICE_LOST_SEC * 1000000000ull;
+ 
+@@ -102,6 +103,8 @@ npt_queue_sync_retire(struct npt_queue *queue, struct npt_queue_sync *sync)
+    npt_event_release_proxy(queue->context, sync->release_proxy);
+    if (sync->check_fence)
+       npt_d3d12_gate_release(sync->check_fence);
++   if (sync->latency_counted)
++      npt_event_latency_retire(queue->context);
+    npt_queue_free_sync(sync);
+ }
+ 
+@@ -126,6 +129,11 @@ npt_queue_sync_submit(struct npt_queue *queue,
+       return false;
+    }
+ 
++   if (ring_idx >= NPT_EVENT_RING_BASE && !sync->check_fence) {
++      sync->latency_counted = true;
++      npt_event_latency_add(queue->context);
++   }
++
+    /* Append to the queue's sync list and wake the worker. */
+    mtx_lock(&queue->sync_thread.mutex);
+    list_addtail(&sync->head, &queue->sync_thread.syncs);
+diff --git a/src/neptune/npt_queue.h b/src/neptune/npt_queue.h
+index fb6d9fc7..318fe14f 100644
+--- a/src/neptune/npt_queue.h
++++ b/src/neptune/npt_queue.h
+@@ -41,6 +41,9 @@ struct npt_queue_sync {
+     * fire consumed by an earlier gate on the same ring can't stall this
+     * one for a full poll period. */
+    bool fast_poll;
++   /* Counted in the context's frame-latency limit (an event-ring arm
++    * that is not a gate); uncounted at retirement. */
++   bool latency_counted;
+ 
+    /* CLOCK_MONOTONIC instant past which the worker gives up and retires
+     * the fence as device-lost rather than trap the guest forever.
+-- 
+2.56.1
+
