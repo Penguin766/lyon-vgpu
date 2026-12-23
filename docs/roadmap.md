@@ -16,11 +16,10 @@
       `doctor`.
 - [x] **Unattended Windows 11 LTSC install** from the user's ISO, with
       Microsoft-signed virtio-win drivers and viogpu3d.
-- [ ] **Windows 11 Pro** (`create --edition pro`, from Microsoft's Windows
+- [x] **Windows 11 Pro** (`create --edition pro`, from Microsoft's Windows
       11 ISO; the image by name, the generic Pro key, unactivated until the
-      user's own key). The ISO check is tested against the LTSC ISO; a Pro
-      install hasn't run yet, for want of the Windows 11 ISO (2026-12-23).
-      New VMs of every edition also get no BitLocker device encryption.
+      user's own key): installed and checked by the user (2026-12-23). New
+      VMs of every edition also get no BitLocker device encryption.
 - [x] Fixed a QEMU bug that hid the TPM from x86 guests (a lyon patch on
       UTM's QEMU 10; QEMU 11 doesn't have the bug): the CRB device was appended to an ACPI scope
       already emitted, so Windows Setup blocked on "TPMVersion 0".
