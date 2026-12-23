@@ -111,6 +111,9 @@
       `neptune_umd.dll`, so lyon doesn't do it.
 - [x] **Caps/Num Lock** (2026-12-21): the guest's follow the host keyboard's
       (QEMU's `Keyboard.Modifiers` against SDL's modifier state).
+- [x] **Held keys repeat** (2026-12-23), at the host's rate: the host's
+      repeats go on to QEMU's PS/2 keyboard, which doesn't repeat by
+      itself. Checked by hand.
 
 - [x] **D3D11 and D3D12** (2026-12-21): `lyon-d3dtest` passes on both
       (drawing, instancing, compute and readback; 120.9 frames/s at vsync with
