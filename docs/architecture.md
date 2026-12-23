@@ -732,11 +732,32 @@ SDL3 window on KWin/Wayland: windowed or borderless full screen
     for lyon-view on QMP (`tests/guest/pointer/jump.py`, which also runs
     the desktop checks below): 418–427 px, the drag's own, against 1565–3750 before, with
     `pulled` 35 ms after the program centred the cursor. On the desktop,
-    16 s of tablet motion set nothing; that took skipping a cursor still on
-    the previous report's target, as Windows moves it after the report's
-    raw input arrives. A program's one-off `SetCursorPos` sets it until the
-    mouse moves the cursor off that point, so the cursor follows relative
-    steps for a moment and then the host's pointer again.
+    tablet motion sets nothing, at an even pace or in fast strokes (a
+    report a millisecond, with stops): a cursor on any tablet report of
+    the last 150 ms counts as the user's, as Windows moves it after the
+    report's raw input arrives, and a cursor only off the reports needs a
+    second pull to the same point. A program's one-off `SetCursorPos` sets
+    it until the mouse moves the cursor off that point, so the cursor
+    follows relative steps for a moment and then the host's pointer again.
+  - **An administrator's window in front** (Device Manager, Task Manager,
+    an admin terminal): Windows then gives a background raw-input listener
+    nothing at all, so every move and stop of the user's looked like a
+    program moving the cursor, and `pulled` came and went: the cursor ran
+    ahead under Windows' acceleration and snapped back. lyon-agent now
+    checks the window in front as it changes: a program whose token it
+    can't read, or of a higher integrity level, and the detector says
+    nothing until another window comes in front (`pulled` and `recentre`
+    stay off; the pointer stays absolute). Measured with `jump.py`, which
+    puts up an elevated window of its own: 38 false `pulled` in 10 s of
+    tablet motion before, none after. A game run as administrator gets no
+    recentring detection for the same reason (a game that hides the cursor
+    still locks it).
+  - **Polls**: every 8 ms, and every millisecond while a program holds the
+    cursor (`pulled` or `recentre`). lyon-view's relative steps come once a
+    frame, about every 8 ms too, and polls in step with them could keep
+    finding the cursor off the point between a step and the game's next
+    recentre: at 70 frames/s, `recentre` dropped for 120 ms in one run of
+    two, and the game saw tablet positions again (5532 px).
   - **DirectInput games** (`tests/guest/dinput/lyon-dinputtest.c`,
     DirectInput 8's system mouse, `GetDeviceState`). In exclusive mode
     Windows hides the cursor itself while the game holds the mouse. A

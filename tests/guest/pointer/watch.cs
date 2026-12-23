@@ -40,9 +40,10 @@ static class RecentreWatch
                     IntPtr fg = Native.GetForegroundWindow();
                     if (seq != lastSeq || fg != lastFg)
                     {
-                        log.WriteLine("t={0} seq={1} target={2},{3} cursor={4},{5} fg={6:X}",
+                        log.WriteLine("t={0} seq={1} target={2},{3} cursor={4},{5} fg={6:X}{7}",
                                       clock.ElapsedMilliseconds, seq, F("absX").GetValue(null), F("absY").GetValue(null),
-                                      ci.pt.X, ci.pt.Y, fg.ToInt64());
+                                      ci.pt.X, ci.pt.Y, fg.ToInt64(), r.Blind ? " blind" : "");
+                        log.Flush(); // a reader may stop it any time
                         lastSeq = seq; lastFg = fg;
                     }
                 }
@@ -61,7 +62,7 @@ static class RecentreWatch
                     try { File.WriteAllText(args[1] + ".state", string.Format("recentre={0} pulled={1}\n", on ? 1 : 0, pulled ? 1 : 0)); stateDirty = false; }
                     catch (IOException) { }
                 }
-                Thread.Sleep(8);
+                Thread.Sleep(r.Holding ? 1 : 8); // as lyon-agent polls
             }
             log.WriteLine("done"); 
         }

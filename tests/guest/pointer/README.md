@@ -14,7 +14,10 @@
 
       tests/guest/pointer/jump.py win11 [RUNS]
 
-  It takes the foreground in Windows for about a minute (RUNS=3); it
-  doesn't touch the host's pointer. Passing: `new` yaw ~420 with pitch 0,
-  `old` several times that; no `pulled` from tablet motion; `pulled=1`
-  after `SetCursorPos`, `pulled=0` after relative motion.
+  It takes the foreground in Windows for about two minutes (RUNS=3), and
+  puts up windows of its own, one of them run as administrator; it doesn't
+  touch the host's pointer. Passing: `new` yaw ~420 with pitch 0, `old`
+  several times that; no `pulled` from tablet motion, even or fast, with
+  an ordinary or an administrator's window in front; `pulled=1` after
+  `SetCursorPos`, `pulled=0` after relative motion. `AGENT=path` builds
+  the detector from another copy of `lyon-agent.cs`, to compare.

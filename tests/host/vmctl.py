@@ -144,17 +144,18 @@ class Vm:
             raise RuntimeError('no user is logged on in the guest')
         return name.split('\\')[-1]
 
-    def run_in_session(self, name, cmdline, wait=300, user=None):
+    def run_in_session(self, name, cmdline, wait=300, user=None, elevated=False):
         """Runs CMDLINE in the logged-on user's session (output to
         C:\\lyon-tests\\logs\\NAME.out) and waits up to WAIT seconds for it;
         returns (exit code or None, output). A CMDLINE that starts programs
-        with `start` returns at once and leaves them running."""
+        with `start` returns at once and leaves them running. elevated: as
+        administrator (the task's highest run level; no UAC prompt)."""
         user = user or self.user()
         self.exec(r'mkdir C:\lyon-tests\logs 2>nul')
         script = f'@echo off\r\n{cmdline} > C:\\lyon-tests\\logs\\{name}.out 2>&1\r\necho %ERRORLEVEL% > C:\\lyon-tests\\logs\\{name}.done\r\n'
         self.put(script, rf'C:\lyon-tests\run-{name}.cmd')
         self.exec(rf'del /q C:\lyon-tests\logs\{name}.done 2>nul & '
-                  rf'schtasks /create /f /tn lyon-test-{name} /tr C:\lyon-tests\run-{name}.cmd /sc once /st 23:59 /ru {user} /it >nul && '
+                  rf'schtasks /create /f /tn lyon-test-{name} /tr C:\lyon-tests\run-{name}.cmd /sc once /st 23:59 /ru {user} /it{" /rl highest" if elevated else ""} >nul && '
                   rf'schtasks /run /tn lyon-test-{name} >nul')
         code, end = None, time.monotonic() + wait
         while time.monotonic() < end:

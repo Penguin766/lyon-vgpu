@@ -80,6 +80,13 @@ static class Native
     [DllImport("user32.dll")] public static extern bool GetClipCursor(out RECT r);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr info, int size, out int needed);
+    [DllImport("advapi32.dll")] public static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")] public static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RAWINPUTDEVICE { public ushort Page, Usage; public uint Flags; public IntPtr Target; }
@@ -402,7 +409,10 @@ static class Agent
                 pointerChanged = true;
                 wake.Set();
             }
-            Thread.Sleep(8);
+            // While a program holds the cursor, every millisecond: the
+            // relative steps come once a frame too, and polls at the same
+            // rate can keep missing the moments it is back on its point.
+            Thread.Sleep(recentring.Holding ? 1 : 8);
         }
     }
 
@@ -431,9 +441,40 @@ static class Agent
         const long Window = 400;     // ms
         const long Free = 150;       // ms off the point: the program stopped
 
-        // From the raw-input thread: the last absolute report's target, the
-        // one before it, and how many relative reports have come.
-        static long absSeq, absX, absY, absAt, relSeq, prevX, prevY;
+        const long Recent = 150;     // ms of tablet reports the cursor may still be on
+
+        // From the raw-input thread: the last absolute report's target, and
+        // how many relative reports have come.
+        static long absSeq, absX, absY, absAt, relSeq;
+        // The targets of the last reports: the cursor can trail the raw
+        // input by several reports when they come every millisecond.
+        static readonly object recentLock = new object();
+        static readonly int[] recentX = new int[64], recentY = new int[64];
+        static readonly long[] recentAt = new long[64];
+        static int recentNext;
+
+        static void Remember(int x, int y)
+        {
+            lock (recentLock)
+            {
+                recentX[recentNext] = x; recentY[recentNext] = y; recentAt[recentNext] = Environment.TickCount;
+                recentNext = (recentNext + 1) % recentX.Length;
+            }
+        }
+
+        /// Whether a tablet report of the last Recent ms put the cursor there.
+        static bool FromTablet(int x, int y)
+        {
+            long now = Environment.TickCount;
+            lock (recentLock)
+            {
+                for (int i = 0; i < recentX.Length; i++)
+                    if (recentAt[i] != 0 && now - recentAt[i] <= Recent
+                        && Math.Abs(recentX[i] - x) <= Away && Math.Abs(recentY[i] - y) <= Away)
+                        return true;
+            }
+            return false;
+        }
 
         readonly System.Collections.Generic.List<long> pulls = new System.Collections.Generic.List<long>();
         readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
@@ -449,7 +490,6 @@ static class Agent
         // input of a report can come after the cursor has moved for it).
         bool cand;
         int candX, candY;
-        long candAbs;
 
         /// A program pulled the cursor and it stays on that point, without
         /// recentre yet: maybe a recentring game starting.
@@ -501,10 +541,10 @@ static class Agent
                             bool virt = (flags & 2) != 0;
                             int vx = virt ? Native.GetSystemMetrics(76) : 0, vy = virt ? Native.GetSystemMetrics(77) : 0;
                             int vw = Native.GetSystemMetrics(virt ? 78 : 0), vh = Native.GetSystemMetrics(virt ? 79 : 1);
-                            Interlocked.Exchange(ref prevX, Interlocked.Read(ref absX));
-                            Interlocked.Exchange(ref prevY, Interlocked.Read(ref absY));
-                            Interlocked.Exchange(ref absX, vx + lx * (vw - 1) / 65535);
-                            Interlocked.Exchange(ref absY, vy + ly * (vh - 1) / 65535);
+                            long x = vx + lx * (vw - 1) / 65535, y = vy + ly * (vh - 1) / 65535;
+                            Remember((int)x, (int)y);
+                            Interlocked.Exchange(ref absX, x);
+                            Interlocked.Exchange(ref absY, y);
                             Interlocked.Exchange(ref absAt, Environment.TickCount);
                             Interlocked.Increment(ref absSeq);
                         }
@@ -514,12 +554,70 @@ static class Agent
             }
         }
 
+        // Windows gives a background listener no raw input while the window
+        // in front belongs to a program above it (one run as administrator:
+        // Device Manager, Task Manager, an admin terminal). With no reports,
+        // the user's own motion looks like a program moving the cursor, so
+        // there the detector says nothing.
+        bool blind;
+        static readonly int ownLevel = IntegrityLevel(Native.GetCurrentProcess());
+
+        public bool Blind { get { return blind; } }
+
+        /// A program pulls the cursor back (pulled or recentre).
+        public bool Holding { get { return on || pinned; } }
+
+        /// The process's mandatory integrity level (e.g. 0x2000 medium,
+        /// 0x3000 high), or -1 if its token can't be read.
+        static int IntegrityLevel(IntPtr process)
+        {
+            IntPtr token;
+            if (!Native.OpenProcessToken(process, 0x0008 /* TOKEN_QUERY */, out token))
+                return -1;
+            IntPtr info = Marshal.AllocHGlobal(256);
+            try
+            {
+                int needed;
+                if (!Native.GetTokenInformation(token, 25 /* TokenIntegrityLevel */, info, 256, out needed))
+                    return -1;
+                IntPtr sid = Marshal.ReadIntPtr(info); // TOKEN_MANDATORY_LABEL.Label.Sid
+                int n = Marshal.ReadByte(Native.GetSidSubAuthorityCount(sid));
+                return n == 0 ? -1 : Marshal.ReadInt32(Native.GetSidSubAuthority(sid, (uint)(n - 1)));
+            }
+            finally { Marshal.FreeHGlobal(info); Native.CloseHandle(token); }
+        }
+
+        static bool CanHearInputFor(IntPtr hwnd)
+        {
+            uint pid;
+            if (hwnd == IntPtr.Zero || Native.GetWindowThreadProcessId(hwnd, out pid) == 0)
+                return false; // nothing in front: a secure desktop (UAC) or a switch
+            IntPtr h = Native.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+            if (h == IntPtr.Zero)
+                return false;
+            try
+            {
+                int level = IntegrityLevel(h);
+                return level >= 0 && ownLevel >= 0 && level <= ownLevel;
+            }
+            finally { Native.CloseHandle(h); }
+        }
+
         // Every poll: whether a program recentres the cursor now.
         public bool Poll(Native.POINT cur)
         {
             long now = clock.ElapsedMilliseconds;
             IntPtr fg = Native.GetForegroundWindow();
-            if (fg != front) { front = fg; on = false; pinned = false; cand = false; pulls.Clear(); }
+            if (fg != front)
+            {
+                front = fg; on = false; pinned = false; cand = false; pulls.Clear();
+                blind = !CanHearInputFor(fg);
+            }
+            if (blind)
+            {
+                lastX = int.MinValue; // start afresh when another window comes in front
+                return false;
+            }
 
             long abs = Interlocked.Read(ref absSeq), rel = Interlocked.Read(ref relSeq);
             bool quiet = abs == lastAbs && rel == lastRel;        // no input since the last poll
@@ -540,49 +638,48 @@ static class Agent
             {
                 cand = false;
                 bool still = Math.Abs(cur.X - candX) <= Near && Math.Abs(cur.Y - candY) <= Near;
-                bool tablet = abs != candAbs
-                    && Math.Abs(Interlocked.Read(ref absX) - candX) <= Away
-                    && Math.Abs(Interlocked.Read(ref absY) - candY) <= Away;
-                if (still && !tablet)
+                if (still && !FromTablet(candX, candY))
                 {
-                    Pull(cur, now);             // nothing the user did moved it
+                    Pull(cur, now, true);       // nothing the user did moved it
                     return on;
                 }
             }
             if (quiet && moved)
             {
-                cand = true; candX = cur.X; candY = cur.Y; candAbs = abs;
+                // The cursor catching up with reports already counted is no pull.
+                if (!FromTablet(cur.X, cur.Y)) { cand = true; candX = cur.X; candY = cur.Y; }
             }
             else if (newRel && pinned && cur.X == px && cur.Y == py)
-                Pull(cur, now);                 // relative steps, and it is back on the point, exactly
+                Pull(cur, now, true);           // relative steps, and it is back on the point, exactly
             else
             {
                 long seq = abs;
                 if (seq == seenSeq || Environment.TickCount - Interlocked.Read(ref absAt) > 100)
                     return on;
-                long tx = Interlocked.Read(ref absX), ty = Interlocked.Read(ref absY);
-                if (Math.Abs(cur.X - tx) <= Away && Math.Abs(cur.Y - ty) <= Away)
-                    return on; // where the tablet put it (so far)
-                // Still where the report before put it: the raw input of a
-                // report can come before the cursor has moved for it.
-                if (Math.Abs(cur.X - Interlocked.Read(ref prevX)) <= Away && Math.Abs(cur.Y - Interlocked.Read(ref prevY)) <= Away)
+                // Where a recent report put it: the raw input of reports can
+                // come before the cursor has moved for them.
+                if (FromTablet(cur.X, cur.Y))
                     return on;
                 seenSeq = seq;
-                Pull(cur, now);
+                Pull(cur, now, false);
             }
             return on;
         }
 
-        void Pull(Native.POINT cur, long now)
+        // sure: nothing but a program can have put the cursor there. A cursor
+        // only away from the tablet's reports pins it at the second pull to
+        // the same point (a game recentring does that within a frame or two).
+        void Pull(Native.POINT cur, long now, bool sure)
         {
             if (pulls.Count == 0 || Math.Abs(cur.X - px) > Near || Math.Abs(cur.Y - py) > Near)
             {
                 pulls.Clear();
                 px = cur.X; py = cur.Y;
             }
-            pinned = true; offSince = -1;
+            offSince = -1;
             pulls.Add(now);
             pulls.RemoveAll(t => now - t > Window);
+            if (sure || pulls.Count >= 2) pinned = true;
             if (pulls.Count >= Pulls) on = true;
         }
     }
