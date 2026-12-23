@@ -718,7 +718,13 @@ SDL3 window on KWin/Wayland: windowed or borderless full screen
     visible or blank. It stayed on through relative motion, went off when
     the program closed, and free tablet motion over the desktop never set
     it.
-  - **No jump as capture starts.** Until the fourth pull the game saw
+  - **No jump as capture starts** (off by default since 2026-12-23:
+    `LYON_VIEW_PULLED_STEPS=1` in lyon-view's environment turns it on). On
+    the user's desktop the cursor still ran ahead and snapped back now and
+    then after the fixes below, and not before this, so lyon-view ignores
+    `pulled` until the cause is found; its log's `mouse:` lines (always
+    on) record every change of the guest cursor's state and of the
+    mouse's mode, with the time since the window opened. Until the fourth pull the game saw
     tablet positions, each counted whole from its centre: a one-second
     drag starting 200 px off the centre turned the test program 1565–3750
     px instead of ~420. So the first pull already makes lyon-agent say

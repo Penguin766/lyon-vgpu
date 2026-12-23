@@ -148,6 +148,10 @@
    - games' mouse: a game reading non-exclusive DirectInput with the
      system cursor showing isn't detected (nothing tells lyon-agent who
      reads DirectInput);
+   - the camera jump as a recentring game takes the mouse is back (lyon-view
+     ignores `pulled`): with it on, the cursor ran ahead and snapped back
+     now and then on the user's desktop, not reproduced over QMP. The
+     log's `mouse:` lines should show what turns the relative mode on;
    - follow a refresh change at once, not at Windows' next restart: needs
      viogpu3d to re-read the EDID on a display event (an unsigned driver),
      or a `neptune_umd.dll` that survives a display-device restart.

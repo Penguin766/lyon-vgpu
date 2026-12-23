@@ -276,6 +276,13 @@ struct Viewer {
     /// A program pulled the guest's cursor (maybe a recentring game
     /// starting): motion goes as relative steps, the pointer stays free.
     nudged: bool,
+    /// Whether `pulled` turns on those relative steps: off unless
+    /// LYON_VIEW_PULLED_STEPS=1. With real mice on the desktop the cursor
+    /// ran ahead under Windows' acceleration and snapped back; the log's
+    /// "mouse:" lines are there to find why.
+    pulled_steps: bool,
+    /// When the window opened, for the log's "mouse:" lines.
+    opened: Instant,
     /// The release chord took the mouse back from a game until the window is
     /// clicked or gains the keyboard again.
     pointer_released: bool,
@@ -469,7 +476,8 @@ impl Viewer {
     /// so the camera spun once as the lock came; relative steps it counts
     /// right from the first.
     fn want_nudged(&self) -> bool {
-        self.focused
+        self.pulled_steps
+            && self.focused
             && !self.pointer_released
             && !self.chord
             && self.guest_pointer.is_some_and(|p| p.pulled)
@@ -492,9 +500,7 @@ impl Viewer {
                 self.pointer(x, y);
             }
             self.nudged = nudge;
-            if self.trace {
-                eprintln!("trace: relative steps, pointer free: {}", if nudge { "on" } else { "off" });
-            }
+            self.mouse_log(if nudge { "relative steps, pointer free (pulled)" } else { "absolute again" });
         }
         if want == self.relative {
             return;
@@ -519,9 +525,7 @@ impl Viewer {
             self.last_pos = None;
         }
         self.relative = want;
-        if self.trace {
-            eprintln!("trace: relative pointer {}", if want { "on" } else { "off" });
-        }
+        self.mouse_log(if want { "relative, pointer locked" } else { "absolute again" });
         self.set_title();
     }
 
@@ -679,17 +683,27 @@ impl Viewer {
     }
 
     fn guest_pointer_said(&mut self, p: GuestPointer) {
-        if self.trace
-            && self.guest_pointer.is_none_or(|q| {
-                q.hidden != p.hidden || q.clipped != p.clipped || q.recentre != p.recentre || q.pulled != p.pulled
-            })
-        {
-            eprintln!(
-                "trace: guest cursor hidden={} clipped={} recentre={} pulled={} at {},{}",
-                p.hidden, p.clipped, p.recentre, p.pulled, p.x, p.y
-            );
+        if self.guest_pointer.is_none_or(|q| {
+            q.hidden != p.hidden || q.clipped != p.clipped || q.recentre != p.recentre || q.pulled != p.pulled
+        }) {
+            // Always logged: what the mouse's mode follows. Few lines, at
+            // changes only.
+            let flags: Vec<&str> = [(p.hidden, "hidden"), (p.clipped, "clipped"), (p.recentre, "recentre"), (p.pulled, "pulled")]
+                .into_iter()
+                .filter_map(|(on, what)| on.then_some(what))
+                .collect();
+            self.mouse_log(&format!(
+                "guest cursor {} at {},{}",
+                if flags.is_empty() { "free".to_string() } else { flags.join(" ") },
+                p.x,
+                p.y
+            ));
         }
         self.guest_pointer = Some(p);
+    }
+
+    fn mouse_log(&self, what: &str) {
+        eprintln!("lyon-view: mouse: +{:.3} s {what}", self.opened.elapsed().as_secs_f64());
     }
 
     fn pointer(&mut self, x: f32, y: f32) {
@@ -1348,6 +1362,8 @@ fn run() -> Result<()> {
         pointer_released: false,
         rel_acc: (0.0, 0.0),
         nudged: false,
+        pulled_steps: std::env::var("LYON_VIEW_PULLED_STEPS").is_ok_and(|v| v == "1"),
+        opened: Instant::now(),
         trace: std::env::var_os("LYON_VIEW_TRACE").is_some(),
         trace_last: None,
         trace_repeats: 0,
