@@ -150,8 +150,9 @@
      reads DirectInput);
    - the camera jump as a recentring game takes the mouse is back (lyon-view
      ignores `pulled`): with it on, the cursor ran ahead and snapped back
-     now and then on the user's desktop, not reproduced over QMP. The
-     log's `mouse:` lines should show what turns the relative mode on;
+     now and then on the user's desktop, not reproduced over QMP; with it
+     off the desktop is right again (the user, 2026-12-23). Back on only
+     after finding, with real-mouse logs, what sets `pulled` there;
    - follow a refresh change at once, not at Windows' next restart: needs
      viogpu3d to re-read the EDID on a display event (an unsigned driver),
      or a `neptune_umd.dll` that survives a display-device restart.
