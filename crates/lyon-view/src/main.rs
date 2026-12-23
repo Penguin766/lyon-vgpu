@@ -1059,13 +1059,20 @@ impl Viewer {
             }
             return;
         }
-        if ev.repeat {
-            // The guest repeats held keys at its own rate.
-            return;
-        }
         let code = ev.scancode.0;
         let qnum = if (0..256).contains(&code) { keymap::USB_TO_QNUM[code as usize] as u32 } else { 0 };
         if qnum == 0 {
+            return;
+        }
+        if ev.repeat {
+            // The guest's keyboard is QEMU's PS/2 one. A real one repeats a
+            // held key itself (typematic), sending its press again; QEMU's
+            // doesn't, so the host's repeats go on as presses of a key still
+            // down, as QEMU's own windows send them (its keyboard state takes
+            // those as autorepeat). Windows sees a real keyboard's repeats.
+            if ev.down && self.keys.contains(&qnum) {
+                self.qemu.key(qnum, true);
+            }
             return;
         }
         if ev.down {

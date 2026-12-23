@@ -648,7 +648,10 @@ SDL3 window on KWin/Wayland: windowed or borderless full screen
 - **Orientation**: QEMU's `y0_top` is GL's; `false` (virtio-gpu's guest
   buffers) is a buffer whose first row is the picture's top, drawn as is.
 - **Input**: keys by position (SDL scancodes, USB usages, to QEMU's qnum
-  codes, table generated from QEMU's keycodemapdb), host repeats dropped,
+  codes, table generated from QEMU's keycodemapdb). A held key repeats at
+  the host's rate: the guest's keyboard is QEMU's PS/2 one, which (unlike a
+  real one) doesn't repeat by itself, so the host's repeats go on as
+  presses of the key still down, as QEMU's own windows send them. Then
   every key and button let go when the window loses the keyboard. The
   keyboard grab (KWin's shortcuts inhibitor) holds while the window has the
   keyboard, so Alt+Tab, Super and the like reach Windows; Ctrl+Alt+Super
