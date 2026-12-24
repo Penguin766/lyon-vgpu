@@ -1,6 +1,8 @@
 //! SDL scancodes (USB HID usages, keyboard page) to QEMU's key numbers (qnum:
 //! PC scancode set 1, 0x80 added for an 0xE0-prefixed key). Generated from
 //! QEMU's keycodemapdb `keymaps.csv` (USB Keycodes and AT set1 keycode columns).
+//! keycodemapdb's generated output may be used under the 3-clause BSD
+//! license (Copyright (c) Individual contributors); see THIRD-PARTY.md.
 
 pub const USB_TO_QNUM: [u16; 256] = [
     0x00, // 0x00

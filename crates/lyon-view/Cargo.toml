@@ -1,9 +1,11 @@
 [package]
 name = "lyon-view"
 description = "The window of a lyon-vgpu VM: QEMU's D-Bus display, drawn with Vulkan in an SDL3 window"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
 
 [dependencies]
 anyhow = "1"

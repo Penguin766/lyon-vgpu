@@ -18,7 +18,7 @@
       Microsoft-signed virtio-win drivers and viogpu3d.
 - [x] **Windows 11 Pro** (`create --edition pro`, from Microsoft's Windows
       11 ISO; the image by name, the generic Pro key, unactivated until the
-      user's own key): installed and checked by the user (2026-12-23). New
+      user's own key): installed and checked by hand (2026-12-23). New
       VMs of every edition also get no BitLocker device encryption.
 - [x] Fixed a QEMU bug that hid the TPM from x86 guests (a lyon patch on
       UTM's QEMU 10; QEMU 11 doesn't have the bug): the CRB device was appended to an ACPI scope
@@ -150,8 +150,9 @@
      reads DirectInput);
    - the camera jump as a recentring game takes the mouse is back (lyon-view
      ignores `pulled`): with it on, the cursor ran ahead and snapped back
-     now and then on the user's desktop, not reproduced over QMP; with it
-     off the desktop is right again (the user, 2026-12-23). Back on only
+     now and then on the desktop with a real mouse, not reproduced over
+     QMP (whose test detector runs unelevated, unlike lyon-agent); with it
+     off the desktop is right again (checked by hand, 2026-12-23). Back on only
      after finding, with real-mouse logs, what sets `pulled` there;
    - follow a refresh change at once, not at Windows' next restart: needs
      viogpu3d to re-read the EDID on a display event (an unsigned driver),

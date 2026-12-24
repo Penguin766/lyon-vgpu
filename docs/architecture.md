@@ -719,9 +719,9 @@ SDL3 window on KWin/Wayland: windowed or borderless full screen
     the program closed, and free tablet motion over the desktop never set
     it.
   - **No jump as capture starts** (off by default since 2026-12-23:
-    `LYON_VIEW_PULLED_STEPS=1` in lyon-view's environment turns it on). On
-    the user's desktop the cursor still ran ahead and snapped back now and
-    then after the fixes below, and not before this, so lyon-view ignores
+    `LYON_VIEW_PULLED_STEPS=1` in lyon-view's environment turns it on). With
+    a real mouse on the desktop, the cursor still ran ahead and snapped back
+    now and then after the fixes below, and never with it off, so lyon-view ignores
     `pulled` until the cause is found; its log's `mouse:` lines (always
     on) record every change of the guest cursor's state and of the
     mouse's mode, with the time since the window opened. Until the fourth pull the game saw
@@ -745,19 +745,17 @@ SDL3 window on KWin/Wayland: windowed or borderless full screen
     second pull to the same point. A program's one-off `SetCursorPos` sets
     it until the mouse moves the cursor off that point, so the cursor
     follows relative steps for a moment and then the host's pointer again.
-  - **An administrator's window in front** (Device Manager, Task Manager,
-    an admin terminal): Windows then gives a background raw-input listener
-    nothing at all, so every move and stop of the user's looked like a
-    program moving the cursor, and `pulled` came and went: the cursor ran
-    ahead under Windows' acceleration and snapped back. lyon-agent now
+  - **A window of a program above the listener's level in front**:
+    Windows then gives a background raw-input listener nothing at all, so
+    every move and stop looks like a program moving the cursor. lyon-agent
     checks the window in front as it changes: a program whose token it
     can't read, or of a higher integrity level, and the detector says
-    nothing until another window comes in front (`pulled` and `recentre`
-    stay off; the pointer stays absolute). Measured with `jump.py`, which
-    puts up an elevated window of its own: 38 false `pulled` in 10 s of
-    tablet motion before, none after. A game run as administrator gets no
-    recentring detection for the same reason (a game that hides the cursor
-    still locks it).
+    nothing until another window comes in front. `jump.py`'s detector runs
+    unelevated, and an elevated window of its own gave it 38 false `pulled`
+    in 10 s of tablet motion before this, none after. lyon-agent itself
+    runs elevated (its logon task's highest run level), so an
+    administrator's window doesn't blind it, and this was not what moved
+    the cursor on the desktop above: that cause is still unknown.
   - **Polls**: every 8 ms, and every millisecond while a program holds the
     cursor (`pulled` or `recentre`). lyon-view's relative steps come once a
     frame, about every 8 ms too, and polls in step with them could keep

@@ -1,8 +1,10 @@
 [package]
 name = "lyon-ctl"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
 description = "Create and run GPU-accelerated Windows VMs on lyon-vgpu"
 
 [dependencies]
