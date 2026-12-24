@@ -159,14 +159,18 @@
      `ID3D11VideoDevice` or `ID3D12VideoDevice`, and Venus offers no
      `VK_KHR_video_decode_queue` (RADV has H.265 decode on the host). Video
      decodes on the guest's CPU in players with their own decoders (VLC,
-     mpv). The likeliest way in leaves the signed guest driver as it is:
-     Neptune (open source, in utmapp/mesa) already carries the D3D11 video
-     interfaces in its protocol and forwards QueryInterface to the host,
-     whose Neptune server answers E_NOINTERFACE for `ID3D11VideoDevice`;
-     DXVK has the device, with stub decoders. So: the host server answering
-     for the video interfaces, then D3D11 decoding in DXVK on Vulkan Video.
-     Other ways: Venus passing Vulkan Video through (Mesa and
-     virglrenderer), or a Media Foundation decoder that decodes on the host;
+     mpv). The signed guest driver cannot be made to decode (tested
+     2026-12-25): apps get Microsoft's d3d11.dll and d3d12.dll, which ask
+     the driver's video DDI, and Neptune's DDI layer (Triton, in
+     utmapp/mesa) has none, so the request never reaches the host, where
+     the protocol and DXVK's video device (decoders stubbed) would carry
+     it. The installed neptune_umd.dll has no D3D11CreateDevice export to
+     go around the runtime, and Venus has no Vulkan Video in its protocol.
+     Hardware decoding needs a new driver build: a video DDI in Triton
+     (upstream, signed by UTM), host decoders in DXVK on Vulkan Video, or
+     Vulkan Video in Venus. Without a driver change, only a Media
+     Foundation decoder that decodes on the host, for Media Foundation
+     apps;
    - follow a refresh change at once, not at Windows' next restart: needs
      viogpu3d to re-read the EDID on a display event (an unsigned driver),
      or a `neptune_umd.dll` that survives a display-device restart.
