@@ -159,8 +159,14 @@
      `ID3D11VideoDevice` or `ID3D12VideoDevice`, and Venus offers no
      `VK_KHR_video_decode_queue` (RADV has H.265 decode on the host). Video
      decodes on the guest's CPU in players with their own decoders (VLC,
-     mpv). Hardware decoding needs Venus to pass Vulkan Video through (Mesa
-     and virglrenderer), or the closed Neptune driver to offer D3D video;
+     mpv). The likeliest way in leaves the signed guest driver as it is:
+     Neptune (open source, in utmapp/mesa) already carries the D3D11 video
+     interfaces in its protocol and forwards QueryInterface to the host,
+     whose Neptune server answers E_NOINTERFACE for `ID3D11VideoDevice`;
+     DXVK has the device, with stub decoders. So: the host server answering
+     for the video interfaces, then D3D11 decoding in DXVK on Vulkan Video.
+     Other ways: Venus passing Vulkan Video through (Mesa and
+     virglrenderer), or a Media Foundation decoder that decodes on the host;
    - follow a refresh change at once, not at Windows' next restart: needs
      viogpu3d to re-read the EDID on a display event (an unsigned driver),
      or a `neptune_umd.dll` that survives a display-device restart.
