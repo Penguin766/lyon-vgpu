@@ -154,6 +154,13 @@
      QMP (whose test detector runs unelevated, unlike lyon-agent); with it
      off the desktop is right again (checked by hand, 2026-12-23). Back on only
      after finding, with real-mouse logs, what sets `pulled` there;
+   - hardware video decoding (H.264, H.265, VP9, AV1): none, checked
+     2026-12-25. Neptune creates D3D11 and D3D12 devices without
+     `ID3D11VideoDevice` or `ID3D12VideoDevice`, and Venus offers no
+     `VK_KHR_video_decode_queue` (RADV has H.265 decode on the host). Video
+     decodes on the guest's CPU in players with their own decoders (VLC,
+     mpv). Hardware decoding needs Venus to pass Vulkan Video through (Mesa
+     and virglrenderer), or the closed Neptune driver to offer D3D video;
    - follow a refresh change at once, not at Windows' next restart: needs
      viogpu3d to re-read the EDID on a display event (an unsigned driver),
      or a `neptune_umd.dll` that survives a display-device restart.
