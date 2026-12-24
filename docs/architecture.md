@@ -1,7 +1,7 @@
 # lyon-vgpu architecture
 
 lyon-vgpu runs GPU-accelerated Windows 11 VMs on a Linux host. It is the Windows
-counterpart of reims-vgpu (macOS guests) and is installed beside it without
+counterpart of [reims-vgpu](https://github.com/steelbrain/reims-vgpu) (macOS guests) and is installed beside it without
 sharing any file, binary, socket or QEMU build with it.
 
 ## Why this shape
