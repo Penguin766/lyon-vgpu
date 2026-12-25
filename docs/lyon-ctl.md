@@ -128,6 +128,15 @@ the first canvas; see architecture.md). It uses a profile of its own,
 switches when it's already running. So bookmarks and sign-ins are separate
 from the normal Edge profile.
 
+**OpenGL, and Vulkan's first GPU.** The guest driver has no OpenGL, so the
+first program that asks for it (FurMark, for one) fails, and Windows then
+installs Microsoft's OpenGL Compatibility Pack from the Store by itself:
+from the next start, programs get OpenGL 4.2 on the GPU. The pack also
+brings Dozen, a Vulkan driver on D3D12 that Windows would list ahead of the
+real GPU. New VMs hide it at first logon, and `lyon-ctl guest-tools NAME`
+hides it in one installed before (`VK_LOADER_DRIVERS_DISABLE=*dzn*`, for
+every program; `guest/vk-drivers/install.ps1 -Remove` undoes it).
+
 **Shared folder.** `lyon-ctl set NAME --share ~/Shared` gives Windows a
 host folder as drive Z:, from the next start. Add `:ro` to keep Windows
 from changing it, and use `--share none` to take it away. After the first

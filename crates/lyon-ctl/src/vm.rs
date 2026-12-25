@@ -991,6 +991,7 @@ pub const GUEST_TOOLS: &[(&str, &str)] = &[
     ("lyon-agent.cs", include_str!("../../../guest/lyon-agent/lyon-agent.cs")),
     ("install.ps1", include_str!("../../../guest/lyon-agent/install.ps1")),
     ("edge-webgpu.ps1", include_str!("../../../guest/edge-webgpu/install.ps1")),
+    ("vk-drivers.ps1", include_str!("../../../guest/vk-drivers/install.ps1")),
 ];
 
 /// The shared folder's guest installer (guest/virtiofs), beside the files
@@ -1034,6 +1035,15 @@ pub fn guest_tools(paths: &Paths, name: &str) -> Result<()> {
     say!("{}", out.trim_end());
     if code != 0 {
         bail!("adding the Edge WebGPU shortcut in {name} failed (exit {code})");
+    }
+    let (code, out) = ga.exec(
+        "powershell.exe",
+        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &format!(r"{folder}\vk-drivers.ps1")],
+        Duration::from_secs(60),
+    )?;
+    say!("{}", out.trim_end());
+    if code != 0 {
+        bail!("hiding Dozen from Vulkan in {name} failed (exit {code})");
     }
     match crate::assets::vk_pacing_files(paths) {
         Some(files) => {

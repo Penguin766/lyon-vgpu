@@ -570,7 +570,10 @@ Basic Render Driver, then Venus. Programs that take the first GPU get Dozen
 (Vulkan 1.2; lyon-vktest lost the device on its first submission, 8 FAIL).
 `VK_LOADER_DRIVERS_DISABLE=*dzn*` hides Dozen from the loader: Venus is
 device 0 again and lyon-vktest passes 25 of 25. It hides Dozen from Zink too,
-which otherwise takes Dozen and finds no pixel format.
+which otherwise takes Dozen and finds no pixel format. `guest/vk-drivers` sets it
+machine-wide, at first logon for new VMs and by `lyon-ctl guest-tools` for
+older ones; programs started after that see Venus first (checked in
+win11-canary: lyon-vktest 25 of 25, the pack's OpenGL unchanged).
 ## 120 Hz
 
 viogpu3d derives its vsync period from the refresh rate in the EDID that

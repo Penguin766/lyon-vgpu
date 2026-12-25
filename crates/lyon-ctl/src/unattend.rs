@@ -256,6 +256,10 @@ Step 'Microsoft Edge (WebGPU) in the Start menu' {{
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $media 'tools\edge-webgpu.ps1')
 }}
 
+Step 'Vulkan: Venus stays the first GPU (Dozen hidden)' {{
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $media 'tools\vk-drivers.ps1')
+}}
+
 if (Test-Path (Join-Path $media 'tools\vk-pacing\install.ps1')) {{
   Step 'Vulkan FIFO pacing layer (vsync for Vulkan programs)' {{
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $media 'tools\vk-pacing\install.ps1')
@@ -351,7 +355,8 @@ mod tests {
         let agent = s.find("qemu-ga-x86_64.msi").unwrap();
         let pacing = s.find(r"tools\vk-pacing\install.ps1").unwrap();
         let edge = s.find(r"tools\edge-webgpu.ps1").unwrap();
-        assert!(gpu < agent && key < agent && pacing < agent && edge < agent);
+        let dozen = s.find(r"tools\vk-drivers.ps1").unwrap();
+        assert!(gpu < agent && key < agent && pacing < agent && edge < agent && dozen < agent);
         // A step's braces come through the format! escaping single.
         assert!(s.contains("if (Test-Path (Join-Path $media 'tools\\vk-pacing\\install.ps1')) {\n"));
         assert_eq!(s.matches('{').count(), s.matches('}').count());
