@@ -154,6 +154,12 @@
      QMP (whose test detector runs unelevated, unlike lyon-agent); with it
      off the desktop is right again (checked by hand, 2026-12-23). Back on only
      after finding, with real-mouse logs, what sets `pulled` there;
+   - OpenGL: Windows installs Microsoft's Compatibility Pack by itself
+     (OpenGL 4.2 on D3D12, fast), and with it Dozen, which takes Vulkan's
+     first GPU from Venus. guest-tools should set
+     `VK_LOADER_DRIVERS_DISABLE=*dzn*` machine-wide (and new VMs from the
+     start); see architecture.md, OpenGL. Zink (OpenGL 4.6) waits in 16 ms
+     steps
    - hardware video decoding (H.264, H.265, VP9, AV1): none, checked
      2026-12-25. Neptune creates D3D11 and D3D12 devices without
      `ID3D11VideoDevice` or `ID3D12VideoDevice`, and Venus offers no

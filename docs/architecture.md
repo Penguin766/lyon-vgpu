@@ -541,6 +541,36 @@ Measured on 2026-12-21, 120 Hz:
 vkQuake already ran at 120 frames/s with its own frame cap. Pacing evened
 it out and removed the hitches at the start of its demo (see Games).
 
+
+## OpenGL
+
+The guest driver has no OpenGL driver (`OpenGLDriverName` is empty), so
+Windows answers OpenGL with its own 1.1 software renderer, and programs that
+need more refuse to start (FurMark: "requires an OpenGL 2.0 compliant
+graphics controller"). Windows then installs Microsoft's "OpenCL, OpenGL, and
+Vulkan Compatibility Pack" (`Microsoft.D3DMappingLayers`) from the Store by
+itself, on a Windows with the Store, and the next start of the program gets
+OpenGL on D3D12 (Mesa's d3d12 driver, through Neptune). Measured 2026-12-25
+in win11-canary with a test program, 32- and 64-bit:
+
+| | OpenGL | heavy shader, 1280x720 | correct |
+|---|---|---|---|
+| Compatibility Pack (D3D12) | 4.2 compatibility, 4.1 core contexts | 1279 frames/s, 1402 draws/s without presents | yes |
+| Mesa 26.3.3 Zink on Venus, app-local `opengl32.dll` | 4.6 | 63 frames/s, 500 draws/s without presents | yes |
+| Mesa llvmpipe (CPU) | 4.6 | 19 frames/s | yes |
+
+Zink's numbers stop at about 63 waits a second: each present and each
+`glFinish` takes about 16 ms, the length of Windows' default timer tick, so a
+wait in Zink or Venus likely sleeps in whole ticks.
+
+The pack also brings **Dozen**, Mesa's Vulkan on D3D12, as a packaged Vulkan
+driver, and Windows' Vulkan loader (1.3.301) lists it first: device 0 becomes
+"Microsoft Direct3D12 (Red Hat VirtIO GPU 3D controller)", then Dozen on the
+Basic Render Driver, then Venus. Programs that take the first GPU get Dozen
+(Vulkan 1.2; lyon-vktest lost the device on its first submission, 8 FAIL).
+`VK_LOADER_DRIVERS_DISABLE=*dzn*` hides Dozen from the loader: Venus is
+device 0 again and lyon-vktest passes 25 of 25. It hides Dozen from Zink too,
+which otherwise takes Dozen and finds no pixel format.
 ## 120 Hz
 
 viogpu3d derives its vsync period from the refresh rate in the EDID that
